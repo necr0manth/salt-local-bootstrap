@@ -1,0 +1,9 @@
+# Copy to a private controller-local file. Use the hostname pinned in known_hosts.
+project-host:
+  host: project-host.example.invalid
+  user: root
+  priv: /root/.ssh/salt-deploy
+  ssh_options:
+    - StrictHostKeyChecking=yes
+    - IdentitiesOnly=yes
+    - BatchMode=yes

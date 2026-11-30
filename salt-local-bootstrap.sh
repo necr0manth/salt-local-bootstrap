@@ -921,6 +921,7 @@ yaml_single_quote() {
 
 run_schema1_dependencies() {
   local salt_call="$1"
+  local side="${2:-minion}"
   local declaration declaration_dir declaration_sls repository_id environment
   local config_dir runtime_pillar_dir install_path dependency_pillar_root root
   local -a declarations=()
@@ -951,7 +952,14 @@ run_schema1_dependencies() {
   config_dir="$RUNTIME_DIR/schema-1-config"
   runtime_pillar_dir="$RUNTIME_DIR/schema-1-pillar"
   dependency_pillar_root="$TARGET_DIR/dependency_pillars"
-  install_path="$(cd "$(dirname "$TARGET_DIR")" && pwd -P)"
+  if [ "$side" = master ]; then
+    # Each project may pin a different revision of the same Git dependency.
+    # Keep these managed checkouts separate from working copies.
+    install_path="/var/cache/salt-local-bootstrap/$repository_id"
+    run_root install -d -m 700 "$install_path"
+  else
+    install_path="$(cd "$(dirname "$TARGET_DIR")" && pwd -P)"
+  fi
 
   mkdir -p "$config_dir" "$runtime_pillar_dir/salt_local_bootstrap"
   chmod 700 "$config_dir" "$runtime_pillar_dir"
@@ -977,7 +985,7 @@ run_schema1_dependencies() {
 
   {
     printf 'salt_dependency_manager:\n'
-    printf '  sides: [minion]\n'
+    printf '  sides: [%s]\n' "$side"
     printf '  install_path: %s\n' "$(yaml_single_quote "$install_path")"
     printf '  repositories:\n'
     printf '    %s:\n' "$repository_id"
@@ -1044,6 +1052,26 @@ run_repo_dependencies() {
     state.apply "$resolved_install_state"
 }
 
+prepare_salt_ssh() {
+  local salt_call
+
+  [ "$#" -eq 1 ] || fail "Usage: bash salt-local-bootstrap.sh --prepare-salt-ssh PROJECT_CHECKOUT"
+  TARGET_DIR="$(cd -- "$1" && pwd -P)" || fail "Project checkout does not exist: $1"
+  git -C "$TARGET_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
+    fail "Expected a Git checkout: $TARGET_DIR"
+  salt_call="$(find_salt_call)" || fail "salt-call is required on the Salt SSH controller"
+  command -v salt-ssh >/dev/null 2>&1 || fail "salt-ssh is required on the Salt SSH controller"
+  PILLAR_ROOT="${PILLAR_ROOT:-$TARGET_DIR/pillar}"
+
+  build_salt_roots
+  if ! state_exists salt_dependency_manager; then
+    git -C "$TARGET_DIR" submodule update --init -- salt-dependency-manager
+    build_salt_roots
+  fi
+  state_exists salt_dependency_manager || fail "The checkout does not provide salt_dependency_manager"
+  run_schema1_dependencies "$salt_call" master
+}
+
 # -----------------------------
 # Main
 # -----------------------------
@@ -1051,6 +1079,12 @@ run_repo_dependencies() {
 main() {
   RUNTIME_DIR="$(mktemp -d)"
   trap 'rm -rf "$RUNTIME_DIR"' EXIT
+
+  if [ "${1:-}" = --prepare-salt-ssh ]; then
+    shift
+    prepare_salt_ssh "$@"
+    return
+  fi
 
   if [ "$(id -u)" -eq 0 ]; then
     log "Running as root. SSH key and cloned repo will belong to root."
