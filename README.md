@@ -17,23 +17,28 @@ roster="$HOME/.config/salt/roster"
 environment=project
 target=project-host
 
-sudo bash salt-local-bootstrap.sh --prepare-salt-ssh "$project"
+sudo PILLAR_ROOT=/etc/salt/pillar/project bash salt-local-bootstrap.sh --prepare-salt-ssh "$project"
 sudo salt-ssh --roster-file="$roster" "$target" test.ping
 sudo salt-ssh --roster-file="$roster" "$target" state.apply saltenv="$environment" pillarenv="$environment" test=True
 sudo salt-ssh --roster-file="$roster" "$target" state.apply saltenv="$environment" pillarenv="$environment"
 ```
 
-Preparation initializes the project's dependency manager submodule if needed
-and registers the roots in `/etc/salt/master.d`. Use the `saltenv` declared in
-the project's `dependency_pillars/*/dependencies.sls`. Keep any other custom
-Salt roots in their own `master.d/*.conf` drop-ins. The target gets its files
-from the controller over SSH.
+Preparation initializes and verifies the pinned dependency manager submodule.
+It leaves an initialized checkout with local changes or another revision in place
+and exits. Use the `saltenv` declared in the project's
+`dependency_pillars/*/dependencies.sls`. Keep custom Salt roots in their own
+`master.d/*.conf` drop-ins. The target gets its files from the controller over SSH.
 
 The dependency manager uses the project checkout directly and keeps its
 pinned Git clones under `/var/cache/salt-local-bootstrap`. A dependency with
 an explicit `path` uses that declared target. Reserve such paths for managed
-checkouts. Deployment Pillar values, including secrets, come from the
-project's declared Pillar roots.
+checkouts. The controller loads the project's tracked nonsecret Pillar.
+For local secrets, copy the project's example files to a directory outside the
+checkout and all Salt file roots. Match the SLS names included by the project's
+Pillar top. `PILLAR_ROOT` adds one such directory and `EXTRA_PILLAR_ROOTS` adds
+more using colon-separated paths. Omit both for projects without local Pillar.
+The generated `master.d` drop-in keeps project Pillar directories out of the
+state fileserver. Restart a separately running Salt Master to load the new config.
 
 ## Standalone Salt
 

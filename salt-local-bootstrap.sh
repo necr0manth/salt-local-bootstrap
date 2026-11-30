@@ -919,11 +919,120 @@ yaml_single_quote() {
   printf "'%s'" "$value"
 }
 
+# Keep the controller-only Pillar configuration separate from the dependency
+# manager drop-in so that neither rewrites the other on repeated preparation.
+configure_salt_ssh_pillar() {
+  local salt_call_path salt_python
+  salt_call_path="$(readlink -f -- "$1")"
+  salt_python="$(dirname -- "$salt_call_path")/bin/python3"
+  [ -x "$salt_python" ] || salt_python=python3
+
+  run_root "$salt_python" - "$2" "$TARGET_DIR" "$PILLAR_ROOT" "$EXTRA_PILLAR_ROOTS" <<'PY'
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import tempfile
+
+import salt.config
+import salt.utils.yaml
+
+
+def load_config(path):
+    if not path.is_file():
+        return {}
+    return salt.utils.yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def abort(message):
+    raise SystemExit(f"[bootstrap] ERROR: {message}")
+
+
+environment, checkout, primary, extras = sys.argv[1:]
+config = Path("/etc/salt/master")
+config_directory = config.parent / "master.d"
+managed_config = config_directory / f"50-salt-dependency-manager-{environment}.conf"
+if not managed_config.is_file():
+    abort(f"dependency manager did not generate {managed_config}")
+
+master = salt.config.master_config(str(config))
+state_roots = {
+    Path(path).resolve()
+    for roots in master["file_roots"].values()
+    for path in roots
+}
+pillar_roots = []
+for entry in filter(None, [primary, *extras.split(":")]):
+    path = Path(entry)
+    if not path.is_absolute() or not path.is_dir():
+        abort(f"external Pillar root must be an existing absolute directory: {path}")
+    path = path.resolve()
+    if any(path.is_relative_to(root) or root.is_relative_to(path) for root in state_roots):
+        abort(f"external Pillar root overlaps a Salt file root: {path}")
+    if str(path) not in pillar_roots:
+        pillar_roots.append(str(path))
+
+declared = load_config(managed_config)["pillar_roots"][environment]
+protected = [
+    Path(checkout) / "pillar",
+    Path(checkout) / "dependency_pillars",
+    *(Path(path) for path in declared),
+]
+for path in protected:
+    if any(root.is_relative_to(path.resolve()) for root in state_roots):
+        abort(f"Pillar directory contains a Salt file root: {path}")
+
+# Salt's roots fileserver checks these filters on a direct salt:// lookup.
+# Salt's Pillar client reads pillar_roots independently of those filters.
+base_filters = load_config(config).get("file_ignore_regex") or []
+filters = list(dict.fromkeys([
+    *base_filters,
+    *(f"^{re.escape(str(path))}(?:/|$)" for path in protected),
+    *(f"^{re.escape(str(path.resolve()))}(?:/|$)" for path in protected),
+]))
+dropin_values = {"file_ignore_regex": filters}
+if pillar_roots:
+    dropin_values["pillar_roots"] = {environment: pillar_roots}
+dropin = config_directory / f"70-salt-local-bootstrap-{environment}.conf"
+contents = json.dumps(dropin_values, indent=2) + "\n"
+previous = dropin.read_text(encoding="utf-8") if dropin.exists() else None
+
+
+def install(new_contents):
+    with tempfile.NamedTemporaryFile(
+        dir=config_directory, mode="w", encoding="utf-8", delete=False
+    ) as stream:
+        temporary_path = Path(stream.name)
+        try:
+            stream.write(new_contents)
+            stream.close()
+            temporary_path.chmod(0o644)
+            os.replace(temporary_path, dropin)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+
+if previous != contents:
+    install(contents)
+effective = salt.config.master_config(str(config))
+if not set(filters).issubset(effective["file_ignore_regex"] or []) or not set(
+    pillar_roots
+).issubset(effective["pillar_roots"].get(environment, [])):
+    if previous != contents:
+        if previous is None:
+            dropin.unlink()
+        else:
+            install(previous)
+    abort(f"master includes override the Pillar protection for {environment}")
+PY
+}
+
 run_schema1_dependencies() {
   local salt_call="$1"
   local side="${2:-minion}"
   local declaration declaration_dir declaration_sls repository_id environment
-  local config_dir runtime_pillar_dir install_path dependency_pillar_root root
+  local config_dir runtime_pillar_dir install_path dependency_pillar_root root controller_saltenv
   local -a declarations=()
 
   mapfile -d '' -t declarations < <(
@@ -1000,6 +1109,34 @@ run_schema1_dependencies() {
   fi
 
   log "Applying dependency state: salt_dependency_manager"
+  if [ "$side" = master ]; then
+    local result="$RUNTIME_DIR/controller-apply.json"
+    run_root "$salt_call" --local --retcode-passthrough --out=json --id "$SALT_ID" \
+      --config-dir "$config_dir" state.apply salt_dependency_manager \
+      saltenv="$environment" pillarenv="$environment" > "$result" ||
+      { cat "$result"; fail "Could not prepare the Salt controller"; }
+    controller_saltenv="$(python3 - "$result" <<'PY'
+import json
+import re
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    states = json.load(stream)["local"]
+state = next(value for value in states.values()
+             if value.get("__id__") == "salt_dependency_manager_master_config")
+pattern = r"/etc/salt/master[.]d/50-salt-dependency-manager-([A-Za-z0-9][A-Za-z0-9_.-]*)[.]conf"
+match = re.fullmatch(pattern, state["name"])
+if not match:
+    raise SystemExit("Unexpected dependency manager drop-in name")
+changed = sum(bool(value["changes"]) for value in states.values())
+print(f"Succeeded: {len(states)} ({changed} changed)\nFailed: 0", file=sys.stderr)
+print(match[1])
+PY
+)"
+    configure_salt_ssh_pillar "$salt_call" "$controller_saltenv"
+    return
+  fi
+
   run_root "$salt_call" --local --retcode-passthrough --id "$SALT_ID" \
     --config-dir "$config_dir" \
     state.apply salt_dependency_manager \
@@ -1052,6 +1189,29 @@ run_repo_dependencies() {
     state.apply "$resolved_install_state"
 }
 
+verify_controller_dependency_manager() {
+  local path=salt-dependency-manager entry mode revision stage actual
+
+  entry="$(git -C "$TARGET_DIR" ls-files --stage -- "$path")"
+  if [ -z "$entry" ]; then
+    return
+  fi
+  read -r mode revision stage _ <<< "$entry"
+  if [[ "$entry" == *$'\n'* ]] || [ "$mode" != 160000 ] || [ "$stage" != 0 ]; then
+    fail "Expected one resolved Git submodule entry at $path"
+  fi
+
+  if [ ! -e "$TARGET_DIR/$path/.git" ]; then
+    git -C "$TARGET_DIR" submodule update --init --checkout -- "$path"
+  fi
+  actual="$(git -C "$TARGET_DIR/$path" rev-parse HEAD)" ||
+    fail "Cannot determine the dependency manager revision at $path"
+  [ "$actual" = "$revision" ] ||
+    fail "Dependency manager is at $actual, expected $revision. Preserve your work before checking out the pinned revision."
+  [ -z "$(git -C "$TARGET_DIR/$path" status --porcelain)" ] ||
+    fail "Dependency manager has local changes. Preserve them before preparing the controller."
+}
+
 prepare_salt_ssh() {
   local salt_call
 
@@ -1061,13 +1221,11 @@ prepare_salt_ssh() {
     fail "Expected a Git checkout: $TARGET_DIR"
   salt_call="$(find_salt_call)" || fail "salt-call is required on the Salt SSH controller"
   command -v salt-ssh >/dev/null 2>&1 || fail "salt-ssh is required on the Salt SSH controller"
-  PILLAR_ROOT="${PILLAR_ROOT:-$TARGET_DIR/pillar}"
+  [ -z "$(git -C "$TARGET_DIR" ls-files --others -- pillar dependency_pillars)" ] ||
+    fail "Move local Pillar files out of the checkout and supply their directory with PILLAR_ROOT or EXTRA_PILLAR_ROOTS."
 
+  verify_controller_dependency_manager
   build_salt_roots
-  if ! state_exists salt_dependency_manager; then
-    git -C "$TARGET_DIR" submodule update --init -- salt-dependency-manager
-    build_salt_roots
-  fi
   state_exists salt_dependency_manager || fail "The checkout does not provide salt_dependency_manager"
   run_schema1_dependencies "$salt_call" master
 }
