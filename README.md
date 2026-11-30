@@ -1,3 +1,62 @@
+# salt-local-bootstrap
+
+Prepare a Salt SSH controller in WSL from a checked-out infrastructure project,
+or bootstrap a standalone Salt machine.
+
+## Salt SSH from WSL
+
+Run these commands in WSL with Salt's `salt-call` and `salt-ssh` installed. The
+controller needs Git access to the project's dependencies and mount namespace
+support (WSL 2). The target needs Python and SSH access. Configure your target in a local copy of
+[`roster.example`](roster.example) and verify its host key independently before
+adding it to the controller account's known hosts.
+
+```sh
+project=/mnt/c/Projects/infrastructure/salt-project
+roster="$HOME/.config/salt/roster"
+environment=project
+target=project-host
+
+sudo PILLAR_ROOT=/etc/salt/pillar/project bash salt-local-bootstrap.sh --prepare-salt-ssh "$project"
+sudo salt-ssh --roster-file="$roster" "$target" test.ping
+sudo salt-ssh --roster-file="$roster" "$target" state.apply saltenv="$environment" pillarenv="$environment" test=True
+sudo salt-ssh --roster-file="$roster" "$target" state.apply saltenv="$environment" pillarenv="$environment"
+```
+
+Preparation initializes and verifies the pinned dependency manager submodule.
+It leaves an initialized checkout with local changes or another revision in place
+and exits. Use the `saltenv` declared in the project's
+`dependency_pillars/*/dependencies.sls`. Keep custom Salt roots in their own
+`master.d/*.conf` drop-ins. The target gets its files from the controller over SSH.
+
+The dependency manager uses the project checkout directly and keeps its
+pinned Git clones under `/var/cache/salt-local-bootstrap`. A dependency with
+an explicit `path` uses that declared target. Reserve such paths for managed
+checkouts. The controller loads the project's tracked nonsecret Pillar.
+For local secrets, copy the project's example files to a directory outside the
+checkout and all Salt file roots. Match the SLS names included by the project's
+Pillar top. `PILLAR_ROOT` adds one such directory and `EXTRA_PILLAR_ROOTS` adds
+more using colon-separated paths. Omit both for projects without local Pillar.
+The controller serves a snapshot of tracked state files with Pillar excluded.
+Add new state files to Git and rerun preparation after checkout changes.
+Restart a separately running Salt Master to load the updated configuration.
+For a project with no dependencies, its schema-1 declaration can use
+`repositories: {}` and `repository_order: []`.
+
+## Standalone Salt
+
+Either command installs Salt and Git, configures SSH access for Git, checks
+out the project with submodules, and applies its dependency state locally.
+
+```sh
 bash <(curl -fsSL https://raw.githubusercontent.com/necr0manth/salt-local-bootstrap/main/salt-local-bootstrap.sh)
 
 wget -qO- https://raw.githubusercontent.com/necr0manth/salt-local-bootstrap/main/salt-local-bootstrap.sh | bash
+```
+
+`REPO_URL`, `TARGET_DIR` and `INSTALL_STATE` select the project and dependency
+state. `PILLAR_ROOT` and `EXTRA_{FILE,PILLAR}_ROOTS` add or override root paths.
+`SALT_ID`, `SYNC_SALT_EXTENSIONS`, `SSH_KEY`, `SSH_KEY_COMMENT` and
+`CONVERT_SUBMODULE_HTTPS_TO_SSH` control local identity and Git setup.
+`SALT_BOOTSTRAP_{VERSION,URL,SHA256,ARGS}` control the pinned installer.
+`BOOTSTRAP_STATE_FILE` names the optional project state selector.
