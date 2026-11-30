@@ -933,6 +933,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -966,28 +968,34 @@ def atomic_write(path, contents, mode=0o644):
             temporary_path.unlink(missing_ok=True)
 
 
-def publish_files(roots, protected, master, cache):
-    # Serving checkout roots in place would expose newly added symbolic links.
-    # Copy tracked state files into an immutable view; no link can point outside it.
+def publish_files(roots, protected, master, cache, pillar_uid=None, external=()):
+    # Serving live checkouts would expose newly added symbolic links.
     with tempfile.TemporaryDirectory(dir=cache) as temporary:
         temporary = Path(temporary)
         digest = hashlib.sha256()
+        if pillar_uid is not None:
+            # The published path is visible in the master configuration.
+            # Keep content digests of secret Pillar files private.
+            key = cache / ".cache-key"
+            if not key.exists():
+                atomic_write(key, os.urandom(32), mode=0o600)
+            digest.update(key.read_bytes())
+            digest.update(f"uid {pillar_uid}\0".encode())
         for index, source_root in enumerate(roots):
             target_root = temporary / str(index)
             target_root.mkdir(mode=0o755)
             digest.update(f"root {index}\0".encode())
-            tracked = subprocess.check_output(
-                ["git", "-C", str(source_root), "ls-files", "--stage", "-z",
-                 "--recurse-submodules"]
-            )
-            for record in filter(None, tracked.split(b"\0")):
-                metadata, name = record.split(b"\t", 1)
-                mode, _, stage = metadata.split()
+            if source_root in external:
+                files = [
+                    (b"100644", os.fsencode(path.relative_to(source_root)))
+                    for path in sorted(source_root.rglob("*"))
+                    if ".git" not in path.relative_to(source_root).parts
+                    and (path.is_file() or path.is_symlink())
+                ]
+            else:
+                files = tracked_files(source_root)
+            for mode, name in files:
                 source = source_root / os.fsdecode(name)
-                if stage != b"0":
-                    abort(f"unmerged state file: {source}")
-                if mode == b"160000":
-                    continue
                 resolved = source.resolve()
                 if inside(source, protected) or inside(resolved, protected):
                     continue
@@ -995,7 +1003,7 @@ def publish_files(roots, protected, master, cache):
                     if source.is_symlink():
                         continue
                     abort(f"state file escapes its checkout: {source}")
-                if salt.fileserver.is_file_ignored(master, str(source)):
+                if pillar_uid is None and salt.fileserver.is_file_ignored(master, str(source)):
                     continue
                 target = target_root / source.relative_to(source_root)
                 if source.is_symlink():
@@ -1019,9 +1027,27 @@ def publish_files(roots, protected, master, cache):
                     abort(f"state file is not a regular file: {source}")
         published = cache / digest.hexdigest()
         if not published.exists():
-            temporary.chmod(0o755)
+            if pillar_uid is None:
+                temporary.chmod(0o755)
+            else:
+                if shutil.which("setfacl") is None:
+                    abort("setfacl is required for a non-root Salt Master (install the acl package)")
+                subprocess.run(["setfacl", "-R", "-m", f"u:{pillar_uid}:rX", "--", str(temporary)], check=True)
             os.rename(temporary, published)
         return [str(published / str(index)) for index in range(len(roots))]
+
+
+def tracked_files(root):
+    tracked = subprocess.check_output(
+        ["git", "-C", str(root), "ls-files", "--stage", "-z", "--recurse-submodules"]
+    )
+    for record in filter(None, tracked.split(b"\0")):
+        metadata, name = record.split(b"\t", 1)
+        mode, _, stage = metadata.split()
+        if stage != b"0":
+            abort(f"unmerged file: {root / os.fsdecode(name)}")
+        if mode != b"160000":
+            yield mode, name
 
 
 generated, minion, checkout, primary, extras = sys.argv[1:]
@@ -1071,12 +1097,24 @@ with (cache / ".publish.lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     file_roots = publish_files(source_roots, protected, master, cache)
     pillar_roots = list(dict.fromkeys([*declared, *external]))
-    targets = [(config, salt.config.master_config, dropin, file_roots)]
+    master_pillar_roots = pillar_roots
+    master_uid = pwd.getpwnam(master["user"]).pw_uid
+    if pillar_roots and master_uid:
+        private_cache = cache.parent.parent / "pillar-files" / environment
+        if any(inside(private_cache.resolve(), [root]) or inside(root, [private_cache.resolve()])
+               for root in [*source_roots, *other_roots]):
+            abort("Pillar snapshot cache overlaps a Salt file root")
+        private_cache.mkdir(parents=True, exist_ok=True, mode=0o711)
+        master_pillar_roots = publish_files(
+            [Path(path).resolve() for path in pillar_roots], [], master, private_cache,
+            pillar_uid=master_uid, external=[Path(path) for path in external],
+        )
+    targets = [(config, salt.config.master_config, dropin, file_roots, master_pillar_roots)]
     if minion:
         minion_dropin = config.parent / "minion.d" / Path(minion).name
         minion_dropin.parent.mkdir(mode=0o755, exist_ok=True)
         targets.append((config.parent / "minion", salt.config.minion_config,
-                        minion_dropin, declaration["file_roots"][environment]))
+                        minion_dropin, declaration["file_roots"][environment], pillar_roots))
 
     files = [legacy, *(target[2] for target in targets)]
     for path in files:
@@ -1086,10 +1124,10 @@ with (cache / ".publish.lock").open("a") as lock:
                 for p in files}
     changes = {}
     try:
-        for config_path, read_effective, path, roots in targets:
+        for config_path, read_effective, path, roots, target_pillar_roots in targets:
             contents = {
                 "file_roots": {environment: roots},
-                "pillar_roots": {environment: pillar_roots},
+                "pillar_roots": {environment: target_pillar_roots},
             }
             payload = (json.dumps(contents, indent=2) + "\n").encode()
             if previous[path] is None or previous[path][0] != payload:
@@ -1100,7 +1138,7 @@ with (cache / ".publish.lock").open("a") as lock:
                 legacy.unlink()
             effective = read_effective(str(config_path))
             if effective["file_roots"].get(environment) != roots or \
-               effective["pillar_roots"].get(environment) != pillar_roots:
+               effective["pillar_roots"].get(environment) != target_pillar_roots:
                 abort(f"{config_path.name} includes override the configuration for {environment}")
     except BaseException:
         for path, saved in reversed(changes.items()):

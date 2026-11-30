@@ -61,7 +61,11 @@ checkout and all Salt file roots. Match the SLS names included by the project's
 Pillar top. `PILLAR_ROOT` adds one such directory and `EXTRA_PILLAR_ROOTS` adds
 more using colon-separated paths. Omit both for projects without local Pillar.
 The controller serves a snapshot of tracked state files with Pillar excluded.
-Add new state files to Git and rerun preparation after checkout changes.
+For a non-root Salt Master, install `acl`. Bootstrap makes a private Pillar
+snapshot readable by the configured master user. It copies tracked repository
+Pillar and files from the external Pillar roots. Rerun bootstrap after Pillar
+changes to refresh that snapshot. Add new state files to Git and rerun
+preparation after checkout changes.
 Restart a separately running Salt Master to load the updated configuration.
 For a project with no dependencies, its schema-1 declaration can use
 `repositories: {}` and `repository_order: []`.
