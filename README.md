@@ -1,7 +1,28 @@
 # salt-local-bootstrap
 
-Prepare a Salt SSH controller in WSL from a checked-out infrastructure project,
-or bootstrap a standalone Salt machine.
+Install a Salt project's dependencies locally, prepare a Salt SSH controller
+in WSL, or bootstrap a new machine.
+
+## Local dependencies
+
+With Git, `salt-call`, and Linux mount namespace support available, run this
+from a checked-out Salt project next to `salt-local-bootstrap`:
+
+```sh
+sudo bash ../salt-local-bootstrap/salt-local-bootstrap.sh --install-dependencies "$PWD"
+```
+
+The command uses the current checkout and installs its pinned dependencies on
+the current machine. It registers the project's roots for a master and for
+masterless `salt-call`. You can run it with no Salt daemons or `salt-ssh`
+installed. It applies only the dependency state. Use the deployment command
+in the project's README to apply its services separately.
+
+Set `PILLAR_ROOT` or `EXTRA_PILLAR_ROOTS` for external Pillar, as below. The
+master serves the tracked state snapshot. Masterless Salt reads local state
+files directly. Rerun dependency installation after changing a pin or adding
+tracked state files to the master snapshot. Reload a running Salt Master to
+pick up changes to its roots.
 
 ## Salt SSH from WSL
 

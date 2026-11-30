@@ -920,14 +920,14 @@ yaml_single_quote() {
 }
 
 # The dependency manager generates its configuration in an isolated /etc/salt.
-# Publish a single atomic drop-in only after validating and preparing its roots.
-publish_salt_ssh_config() {
+# Publish validated drop-ins with an immutable fileserver view for the master.
+publish_dependency_config() {
   local salt_call_path salt_python
   salt_call_path="$(readlink -f -- "$1")"
   salt_python="$(dirname -- "$salt_call_path")/bin/python3"
   [ -x "$salt_python" ] || salt_python=python3
 
-  run_root "$salt_python" - "$2" "$TARGET_DIR" "$PILLAR_ROOT" "$EXTRA_PILLAR_ROOTS" <<'PY'
+  run_root "$salt_python" - "$2" "${3:-}" "$TARGET_DIR" "$PILLAR_ROOT" "$EXTRA_PILLAR_ROOTS" <<'PY'
 import fcntl
 import hashlib
 import json
@@ -1024,11 +1024,13 @@ def publish_files(roots, protected, master, cache):
         return [str(published / str(index)) for index in range(len(roots))]
 
 
-generated, checkout, primary, extras = sys.argv[1:]
+generated, minion, checkout, primary, extras = sys.argv[1:]
 generated = Path(generated)
 config = Path("/etc/salt/master")
 config_directory = config.parent / "master.d"
 declaration = read_config(generated)
+if minion and read_config(Path(minion)) != declaration:
+    abort("dependency manager generated different master and minion roots")
 environment, = declaration["file_roots"]
 source_roots = [Path(path).resolve() for path in declaration["file_roots"][environment]]
 declared = declaration["pillar_roots"][environment]
@@ -1069,39 +1071,56 @@ with (cache / ".publish.lock").open("a") as lock:
     fcntl.flock(lock, fcntl.LOCK_EX)
     file_roots = publish_files(source_roots, protected, master, cache)
     pillar_roots = list(dict.fromkeys([*declared, *external]))
-    contents = {
-        "file_roots": {environment: file_roots},
-        "pillar_roots": {environment: pillar_roots},
-    }
-    payload = (json.dumps(contents, indent=2) + "\n").encode()
+    targets = [(config, salt.config.master_config, dropin, file_roots)]
+    if minion:
+        minion_dropin = config.parent / "minion.d" / Path(minion).name
+        minion_dropin.parent.mkdir(mode=0o755, exist_ok=True)
+        targets.append((config.parent / "minion", salt.config.minion_config,
+                        minion_dropin, declaration["file_roots"][environment]))
+
+    files = [legacy, *(target[2] for target in targets)]
+    for path in files:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            abort(f"managed drop-in is not a regular file: {path}")
     previous = {p: (p.read_bytes(), p.stat().st_mode & 0o777) if p.exists() else None
-                for p in (dropin, legacy)}
-    unchanged = (previous[dropin] is not None and previous[dropin][0] == payload
-                 and previous[legacy] is None)
+                for p in files}
+    changes = {}
     try:
-        if not unchanged:
-            atomic_write(dropin, payload)
-            legacy.unlink(missing_ok=True)
-        effective = salt.config.master_config(str(config))
-        if effective["file_roots"].get(environment) != file_roots or \
-           effective["pillar_roots"].get(environment) != pillar_roots:
-            abort(f"master includes override the configuration for {environment}")
+        for config_path, read_effective, path, roots in targets:
+            contents = {
+                "file_roots": {environment: roots},
+                "pillar_roots": {environment: pillar_roots},
+            }
+            payload = (json.dumps(contents, indent=2) + "\n").encode()
+            if previous[path] is None or previous[path][0] != payload:
+                changes[path] = previous[path]
+                atomic_write(path, payload)
+            if path == dropin and previous[legacy] is not None:
+                changes[legacy] = previous[legacy]
+                legacy.unlink()
+            effective = read_effective(str(config_path))
+            if effective["file_roots"].get(environment) != roots or \
+               effective["pillar_roots"].get(environment) != pillar_roots:
+                abort(f"{config_path.name} includes override the configuration for {environment}")
     except BaseException:
-        if not unchanged:
-            for path in (legacy, dropin):
-                saved = previous[path]
-                if saved is None:
-                    path.unlink(missing_ok=True)
-                else:
-                    atomic_write(path, *saved)
+        for path, saved in reversed(changes.items()):
+            if saved is None:
+                path.unlink(missing_ok=True)
+            else:
+                atomic_write(path, *saved)
         raise
-    print("Controller configuration unchanged" if unchanged else "Updated controller configuration")
+    label = "Local dependency configuration" if minion else "Controller configuration"
+    print(f"Updated {label.lower()}" if changes else f"{label} unchanged")
 PY
 }
 
 run_schema1_dependencies() {
   local salt_call="$1"
-  local side="${2:-minion}"
+  local mode="${2:-legacy}" sides=minion
+  case "$mode" in
+    controller) sides=master ;;
+    local) sides='master, minion' ;;
+  esac
   local declaration declaration_dir declaration_sls repository_id environment
   local config_dir runtime_pillar_dir install_path dependency_pillar_root root
   local -a declarations=()
@@ -1132,7 +1151,7 @@ run_schema1_dependencies() {
   config_dir="$RUNTIME_DIR/schema-1-config"
   runtime_pillar_dir="$RUNTIME_DIR/schema-1-pillar"
   dependency_pillar_root="$TARGET_DIR/dependency_pillars"
-  if [ "$side" = master ]; then
+  if [ "$mode" != legacy ]; then
     # Each project may pin a different revision of the same Git dependency.
     # Keep these managed checkouts separate from working copies.
     install_path="/var/cache/salt-local-bootstrap/$repository_id"
@@ -1165,17 +1184,17 @@ run_schema1_dependencies() {
 
   {
     printf 'salt_dependency_manager:\n'
-    printf '  sides: [%s]\n' "$side"
+    printf '  sides: [%s]\n' "$sides"
     printf '  install_path: %s\n' "$(yaml_single_quote "$install_path")"
     printf '  repositories:\n'
     printf '    %s:\n' "$repository_id"
     printf '      path: %s\n' "$(yaml_single_quote "$TARGET_DIR")"
-    if [ "$side" = master ]; then
+    if [ "$mode" != legacy ]; then
       printf '      source: local\n'
     fi
   } > "$runtime_pillar_dir/salt_local_bootstrap/runtime.sls"
 
-  if [ "$side" = master ]; then
+  if [ "$mode" != legacy ]; then
     local order
     order="$(run_root "$salt_call" --local --retcode-passthrough --out=json --id "$SALT_ID" \
       --config-dir "$config_dir" pillar.get salt_dependency_manager:repository_order \
@@ -1202,10 +1221,11 @@ run_schema1_dependencies() {
   fi
 
   log "Applying dependency state: salt_dependency_manager"
-  if [ "$side" = master ]; then
+  if [ "$mode" != legacy ]; then
     local staged="$RUNTIME_DIR/staged-salt"
     local result="$RUNTIME_DIR/controller-apply.json"
     local -a generated
+    local minion_config=
     mkdir -p "$staged/master.d"
     run_root unshare --mount --propagation private bash -c '
       staged="$1"
@@ -1215,19 +1235,28 @@ run_schema1_dependencies() {
     ' _ "$staged" "$salt_call" --local --retcode-passthrough --out=json --id "$SALT_ID" \
       --config-dir "$config_dir" state.apply salt_dependency_manager \
       saltenv="$environment" pillarenv="$environment" > "$result" ||
-      { cat "$result"; fail "Could not stage the Salt controller configuration"; }
+      { cat "$result"; fail "Could not stage the Salt dependency configuration"; }
     generated=("$staged/master.d"/50-salt-dependency-manager-*.conf)
     [ "${#generated[@]}" -eq 1 ] && [ -f "${generated[0]}" ] ||
-      fail "Dependency manager did not generate exactly one controller drop-in"
-    publish_salt_ssh_config "$salt_call" "${generated[0]}"
+      fail "Dependency manager did not generate exactly one master drop-in"
+    if [ "$mode" = local ]; then
+      minion_config="$staged/minion.d/${generated[0]##*/}"
+      [ -f "$minion_config" ] || fail "Dependency manager did not generate the minion drop-in"
+    fi
+    publish_dependency_config "$salt_call" "${generated[0]}" "$minion_config"
     python3 - "$result" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as stream:
     states = json.load(stream)["local"]
+staged_only = {
+    "salt_dependency_manager_master_config",
+    "salt_dependency_manager_minion_config",
+    "salt_dependency_manager_minion_config_directory",
+}
 changed = sum(bool(state["changes"]) for state in states.values()
-              if state.get("__id__") != "salt_dependency_manager_master_config")
+              if state.get("__id__") not in staged_only)
 print(f"Succeeded: {len(states)} ({changed} dependency changes)\nFailed: 0", file=sys.stderr)
 PY
     return
@@ -1285,7 +1314,7 @@ run_repo_dependencies() {
     state.apply "$resolved_install_state"
 }
 
-verify_controller_dependency_manager() {
+verify_dependency_manager() {
   local path=salt-dependency-manager entry mode revision stage actual
 
   entry="$(git -C "$TARGET_DIR" ls-files --stage -- "$path")"
@@ -1305,25 +1334,28 @@ verify_controller_dependency_manager() {
   [ "$actual" = "$revision" ] ||
     fail "Dependency manager is at $actual, expected $revision. Preserve your work before checking out the pinned revision."
   [ -z "$(git -C "$TARGET_DIR/$path" status --porcelain)" ] ||
-    fail "Dependency manager has local changes. Preserve them before preparing the controller."
+    fail "Dependency manager has local changes. Preserve them before installing dependencies."
 }
 
-prepare_salt_ssh() {
-  local salt_call
-
-  [ "$#" -eq 1 ] || fail "Usage: bash salt-local-bootstrap.sh --prepare-salt-ssh PROJECT_CHECKOUT"
+install_checkout_dependencies() {
+  local option="$1" mode=local salt_call
+  shift
+  [ "$#" -eq 1 ] || fail "Usage: bash salt-local-bootstrap.sh $option PROJECT_CHECKOUT"
+  if [ "$option" = --prepare-salt-ssh ]; then
+    mode=controller
+    command -v salt-ssh >/dev/null 2>&1 || fail "salt-ssh is required on the Salt SSH controller"
+  fi
   TARGET_DIR="$(cd -- "$1" && pwd -P)" || fail "Project checkout does not exist: $1"
   git -C "$TARGET_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
     fail "Expected a Git checkout: $TARGET_DIR"
-  salt_call="$(find_salt_call)" || fail "salt-call is required on the Salt SSH controller"
-  command -v salt-ssh >/dev/null 2>&1 || fail "salt-ssh is required on the Salt SSH controller"
+  salt_call="$(find_salt_call)" || fail "salt-call is required to install dependencies"
   [ -z "$(git -C "$TARGET_DIR" ls-files --others -- pillar dependency_pillars)" ] ||
     fail "Move local Pillar files out of the checkout and supply their directory with PILLAR_ROOT or EXTRA_PILLAR_ROOTS."
 
-  verify_controller_dependency_manager
+  verify_dependency_manager
   build_salt_roots
   state_exists salt_dependency_manager || fail "The checkout does not provide salt_dependency_manager"
-  run_schema1_dependencies "$salt_call" master
+  run_schema1_dependencies "$salt_call" "$mode"
 }
 
 # -----------------------------
@@ -1334,11 +1366,12 @@ main() {
   RUNTIME_DIR="$(mktemp -d)"
   trap 'rm -rf "$RUNTIME_DIR"' EXIT
 
-  if [ "${1:-}" = --prepare-salt-ssh ]; then
-    shift
-    prepare_salt_ssh "$@"
-    return
-  fi
+  case "${1:-}" in
+    --install-dependencies|--prepare-salt-ssh)
+      install_checkout_dependencies "$@"
+      return
+      ;;
+  esac
 
   if [ "$(id -u)" -eq 0 ]; then
     log "Running as root. SSH key and cloned repo will belong to root."
