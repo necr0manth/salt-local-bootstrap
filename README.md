@@ -6,8 +6,8 @@ or bootstrap a standalone Salt machine.
 ## Salt SSH from WSL
 
 Run these commands in WSL with Salt's `salt-call` and `salt-ssh` installed. The
-controller needs Git access to the project's dependencies. The target needs
-Python and SSH access. Configure your target in a local copy of
+controller needs Git access to the project's dependencies and mount namespace
+support (WSL 2). The target needs Python and SSH access. Configure your target in a local copy of
 [`roster.example`](roster.example) and verify its host key independently before
 adding it to the controller account's known hosts.
 
@@ -37,8 +37,11 @@ For local secrets, copy the project's example files to a directory outside the
 checkout and all Salt file roots. Match the SLS names included by the project's
 Pillar top. `PILLAR_ROOT` adds one such directory and `EXTRA_PILLAR_ROOTS` adds
 more using colon-separated paths. Omit both for projects without local Pillar.
-The generated `master.d` drop-in keeps project Pillar directories out of the
-state fileserver. Restart a separately running Salt Master to load the new config.
+The controller serves a snapshot of tracked state files with Pillar excluded.
+Add new state files to Git and rerun preparation after checkout changes.
+Restart a separately running Salt Master to load the updated configuration.
+For a project with no dependencies, its schema-1 declaration can use
+`repositories: {}` and `repository_order: []`.
 
 ## Standalone Salt
 

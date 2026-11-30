@@ -919,29 +919,30 @@ yaml_single_quote() {
   printf "'%s'" "$value"
 }
 
-# Keep the controller-only Pillar configuration separate from the dependency
-# manager drop-in so that neither rewrites the other on repeated preparation.
-configure_salt_ssh_pillar() {
+# The dependency manager generates its configuration in an isolated /etc/salt.
+# Publish a single atomic drop-in only after validating and preparing its roots.
+publish_salt_ssh_config() {
   local salt_call_path salt_python
   salt_call_path="$(readlink -f -- "$1")"
   salt_python="$(dirname -- "$salt_call_path")/bin/python3"
   [ -x "$salt_python" ] || salt_python=python3
 
   run_root "$salt_python" - "$2" "$TARGET_DIR" "$PILLAR_ROOT" "$EXTRA_PILLAR_ROOTS" <<'PY'
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
-import re
+import subprocess
 import sys
 import tempfile
 
 import salt.config
+import salt.fileserver
 import salt.utils.yaml
 
 
-def load_config(path):
-    if not path.is_file():
-        return {}
+def read_config(path):
     return salt.utils.yaml.safe_load(path.read_text(encoding="utf-8")) or {}
 
 
@@ -949,82 +950,151 @@ def abort(message):
     raise SystemExit(f"[bootstrap] ERROR: {message}")
 
 
-environment, checkout, primary, extras = sys.argv[1:]
+def inside(path, roots):
+    return any(path.is_relative_to(root) for root in roots)
+
+
+def atomic_write(path, contents, mode=0o644):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary_path = Path(stream.name)
+        try:
+            stream.write(contents)
+            stream.close()
+            temporary_path.chmod(mode)
+            os.replace(temporary_path, path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+
+def publish_files(roots, protected, master, cache):
+    # Serving checkout roots in place would expose newly added symbolic links.
+    # Copy tracked state files into an immutable view; no link can point outside it.
+    with tempfile.TemporaryDirectory(dir=cache) as temporary:
+        temporary = Path(temporary)
+        digest = hashlib.sha256()
+        for index, source_root in enumerate(roots):
+            target_root = temporary / str(index)
+            target_root.mkdir(mode=0o755)
+            digest.update(f"root {index}\0".encode())
+            tracked = subprocess.check_output(
+                ["git", "-C", str(source_root), "ls-files", "--stage", "-z",
+                 "--recurse-submodules"]
+            )
+            for record in filter(None, tracked.split(b"\0")):
+                metadata, name = record.split(b"\t", 1)
+                mode, _, stage = metadata.split()
+                source = source_root / os.fsdecode(name)
+                if stage != b"0":
+                    abort(f"unmerged state file: {source}")
+                if mode == b"160000":
+                    continue
+                resolved = source.resolve()
+                if inside(source, protected) or inside(resolved, protected):
+                    continue
+                if not resolved.is_relative_to(source_root):
+                    if source.is_symlink():
+                        continue
+                    abort(f"state file escapes its checkout: {source}")
+                if salt.fileserver.is_file_ignored(master, str(source)):
+                    continue
+                target = target_root / source.relative_to(source_root)
+                if source.is_symlink():
+                    link = os.path.relpath(resolved, source.parent)
+                    if not resolved.exists():
+                        continue
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.symlink_to(link)
+                    digest.update(b"link\0" + name + b"\0" + os.fsencode(link) + b"\0")
+                elif resolved.is_file():
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    digest.update(b"file\0" + name + b"\0" + mode + b"\0")
+                    file_digest = hashlib.sha256()
+                    with resolved.open("rb") as original, target.open("wb") as copy:
+                        while chunk := original.read(1024 * 1024):
+                            copy.write(chunk)
+                            file_digest.update(chunk)
+                    target.chmod(0o755 if mode == b"100755" else 0o644)
+                    digest.update(file_digest.digest())
+                elif source.exists():
+                    abort(f"state file is not a regular file: {source}")
+        published = cache / digest.hexdigest()
+        if not published.exists():
+            temporary.chmod(0o755)
+            os.rename(temporary, published)
+        return [str(published / str(index)) for index in range(len(roots))]
+
+
+generated, checkout, primary, extras = sys.argv[1:]
+generated = Path(generated)
 config = Path("/etc/salt/master")
 config_directory = config.parent / "master.d"
-managed_config = config_directory / f"50-salt-dependency-manager-{environment}.conf"
-if not managed_config.is_file():
-    abort(f"dependency manager did not generate {managed_config}")
-
+declaration = read_config(generated)
+environment, = declaration["file_roots"]
+source_roots = [Path(path).resolve() for path in declaration["file_roots"][environment]]
+declared = declaration["pillar_roots"][environment]
 master = salt.config.master_config(str(config))
-state_roots = {
+other_roots = [
     Path(path).resolve()
-    for roots in master["file_roots"].values()
+    for env, roots in master["file_roots"].items() if env != environment
     for path in roots
+]
+protected = {
+    path.resolve()
+    for path in [Path(checkout) / "pillar", Path(checkout) / "dependency_pillars",
+                 *(Path(path) for path in declared)]
 }
-pillar_roots = []
+if any(inside(root, protected) for root in source_roots):
+    abort("Pillar directory contains a Salt file root")
+
+external = []
 for entry in filter(None, [primary, *extras.split(":")]):
     path = Path(entry)
     if not path.is_absolute() or not path.is_dir():
         abort(f"external Pillar root must be an existing absolute directory: {path}")
     path = path.resolve()
-    if any(path.is_relative_to(root) or root.is_relative_to(path) for root in state_roots):
+    if any(path.is_relative_to(root) or root.is_relative_to(path)
+           for root in [*source_roots, *other_roots]):
         abort(f"external Pillar root overlaps a Salt file root: {path}")
-    if str(path) not in pillar_roots:
-        pillar_roots.append(str(path))
+    if str(path) not in external:
+        external.append(str(path))
 
-declared = load_config(managed_config)["pillar_roots"][environment]
-protected = [
-    Path(checkout) / "pillar",
-    Path(checkout) / "dependency_pillars",
-    *(Path(path) for path in declared),
-]
-for path in protected:
-    if any(root.is_relative_to(path.resolve()) for root in state_roots):
-        abort(f"Pillar directory contains a Salt file root: {path}")
-
-# Salt's roots fileserver checks these filters on a direct salt:// lookup.
-# Salt's Pillar client reads pillar_roots independently of those filters.
-base_filters = load_config(config).get("file_ignore_regex") or []
-filters = list(dict.fromkeys([
-    *base_filters,
-    *(f"^{re.escape(str(path))}(?:/|$)" for path in protected),
-    *(f"^{re.escape(str(path.resolve()))}(?:/|$)" for path in protected),
-]))
-dropin_values = {"file_ignore_regex": filters}
-if pillar_roots:
-    dropin_values["pillar_roots"] = {environment: pillar_roots}
-dropin = config_directory / f"70-salt-local-bootstrap-{environment}.conf"
-contents = json.dumps(dropin_values, indent=2) + "\n"
-previous = dropin.read_text(encoding="utf-8") if dropin.exists() else None
-
-
-def install(new_contents):
-    with tempfile.NamedTemporaryFile(
-        dir=config_directory, mode="w", encoding="utf-8", delete=False
-    ) as stream:
-        temporary_path = Path(stream.name)
+os.umask(0o022)
+cache = Path("/var/cache/salt-local-bootstrap/state-files") / environment
+cache.mkdir(parents=True, exist_ok=True, mode=0o755)
+config_directory.mkdir(parents=True, exist_ok=True, mode=0o755)
+dropin = config_directory / generated.name
+# Earlier unpublished controller builds stored Pillar overrides in a second drop-in.
+legacy = config_directory / f"70-salt-local-bootstrap-{environment}.conf"
+with (cache / ".publish.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    file_roots = publish_files(source_roots, protected, master, cache)
+    pillar_roots = list(dict.fromkeys([*declared, *external]))
+    contents = {
+        "file_roots": {environment: file_roots},
+        "pillar_roots": {environment: pillar_roots},
+    }
+    payload = (json.dumps(contents, indent=2) + "\n").encode()
+    previous = {p: (p.read_bytes(), p.stat().st_mode & 0o777) if p.exists() else None
+                for p in (dropin, legacy)}
+    if previous[dropin] and previous[dropin][0] == payload and previous[legacy] is None:
+        print("Controller configuration unchanged")
+    else:
         try:
-            stream.write(new_contents)
-            stream.close()
-            temporary_path.chmod(0o644)
-            os.replace(temporary_path, dropin)
-        finally:
-            temporary_path.unlink(missing_ok=True)
-
-
-if previous != contents:
-    install(contents)
-effective = salt.config.master_config(str(config))
-if not set(filters).issubset(effective["file_ignore_regex"] or []) or not set(
-    pillar_roots
-).issubset(effective["pillar_roots"].get(environment, [])):
-    if previous != contents:
-        if previous is None:
-            dropin.unlink()
-        else:
-            install(previous)
-    abort(f"master includes override the Pillar protection for {environment}")
+            atomic_write(dropin, payload)
+            legacy.unlink(missing_ok=True)
+            effective = salt.config.master_config(str(config))
+            if effective["file_roots"].get(environment) != file_roots or \
+               effective["pillar_roots"].get(environment) != pillar_roots:
+                abort(f"master includes override the configuration for {environment}")
+        except BaseException:
+            for path in (legacy, dropin):
+                saved = previous[path]
+                if saved is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    atomic_write(path, *saved)
+            raise
+        print("Updated controller configuration")
 PY
 }
 
@@ -1032,7 +1102,7 @@ run_schema1_dependencies() {
   local salt_call="$1"
   local side="${2:-minion}"
   local declaration declaration_dir declaration_sls repository_id environment
-  local config_dir runtime_pillar_dir install_path dependency_pillar_root root controller_saltenv
+  local config_dir runtime_pillar_dir install_path dependency_pillar_root root
   local -a declarations=()
 
   mapfile -d '' -t declarations < <(
@@ -1099,7 +1169,29 @@ run_schema1_dependencies() {
     printf '  repositories:\n'
     printf '    %s:\n' "$repository_id"
     printf '      path: %s\n' "$(yaml_single_quote "$TARGET_DIR")"
+    if [ "$side" = master ]; then
+      printf '      source: local\n'
+    fi
   } > "$runtime_pillar_dir/salt_local_bootstrap/runtime.sls"
+
+  if [ "$side" = master ]; then
+    local order
+    order="$(run_root "$salt_call" --local --retcode-passthrough --out=json --id "$SALT_ID" \
+      --config-dir "$config_dir" pillar.get salt_dependency_manager:repository_order \
+      saltenv="$environment" pillarenv="$environment")"
+    if python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["local"] not in ("", [], None))' <<< "$order"; then
+      if [ ! -d "$TARGET_DIR/pillar" ]; then
+        local declared_pillar
+        declared_pillar="$(run_root "$salt_call" --local --retcode-passthrough --out=json --id "$SALT_ID" \
+          --config-dir "$config_dir" pillar.get "salt_dependency_manager:repositories:$repository_id:pillar_roots" \
+          saltenv="$environment" pillarenv="$environment")"
+        if python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["local"] not in ("", None))' <<< "$declared_pillar"; then
+          printf '      pillar_roots: []\n' >> "$runtime_pillar_dir/salt_local_bootstrap/runtime.sls"
+        fi
+      fi
+      printf '  repository_order: [%s]\n' "$repository_id" >> "$runtime_pillar_dir/salt_local_bootstrap/runtime.sls"
+    fi
+  fi
 
   if [ "$SYNC_SALT_EXTENSIONS" = "1" ]; then
     log "Syncing Salt extension modules from schema-1 file roots"
@@ -1110,30 +1202,33 @@ run_schema1_dependencies() {
 
   log "Applying dependency state: salt_dependency_manager"
   if [ "$side" = master ]; then
+    local staged="$RUNTIME_DIR/staged-salt"
     local result="$RUNTIME_DIR/controller-apply.json"
-    run_root "$salt_call" --local --retcode-passthrough --out=json --id "$SALT_ID" \
+    local -a generated
+    mkdir -p "$staged/master.d"
+    run_root unshare --mount --propagation private bash -c '
+      staged="$1"
+      shift
+      mount --bind -- "$staged" /etc/salt || exit
+      exec "$@"
+    ' _ "$staged" "$salt_call" --local --retcode-passthrough --out=json --id "$SALT_ID" \
       --config-dir "$config_dir" state.apply salt_dependency_manager \
       saltenv="$environment" pillarenv="$environment" > "$result" ||
-      { cat "$result"; fail "Could not prepare the Salt controller"; }
-    controller_saltenv="$(python3 - "$result" <<'PY'
+      { cat "$result"; fail "Could not stage the Salt controller configuration"; }
+    generated=("$staged/master.d"/50-salt-dependency-manager-*.conf)
+    [ "${#generated[@]}" -eq 1 ] && [ -f "${generated[0]}" ] ||
+      fail "Dependency manager did not generate exactly one controller drop-in"
+    publish_salt_ssh_config "$salt_call" "${generated[0]}"
+    python3 - "$result" <<'PY'
 import json
-import re
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as stream:
     states = json.load(stream)["local"]
-state = next(value for value in states.values()
-             if value.get("__id__") == "salt_dependency_manager_master_config")
-pattern = r"/etc/salt/master[.]d/50-salt-dependency-manager-([A-Za-z0-9][A-Za-z0-9_.-]*)[.]conf"
-match = re.fullmatch(pattern, state["name"])
-if not match:
-    raise SystemExit("Unexpected dependency manager drop-in name")
-changed = sum(bool(value["changes"]) for value in states.values())
-print(f"Succeeded: {len(states)} ({changed} changed)\nFailed: 0", file=sys.stderr)
-print(match[1])
+changed = sum(bool(state["changes"]) for state in states.values()
+              if state.get("__id__") != "salt_dependency_manager_master_config")
+print(f"Succeeded: {len(states)} ({changed} dependency changes)\nFailed: 0", file=sys.stderr)
 PY
-)"
-    configure_salt_ssh_pillar "$salt_call" "$controller_saltenv"
     return
   fi
 
