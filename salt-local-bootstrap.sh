@@ -1076,25 +1076,26 @@ with (cache / ".publish.lock").open("a") as lock:
     payload = (json.dumps(contents, indent=2) + "\n").encode()
     previous = {p: (p.read_bytes(), p.stat().st_mode & 0o777) if p.exists() else None
                 for p in (dropin, legacy)}
-    if previous[dropin] and previous[dropin][0] == payload and previous[legacy] is None:
-        print("Controller configuration unchanged")
-    else:
-        try:
+    unchanged = (previous[dropin] is not None and previous[dropin][0] == payload
+                 and previous[legacy] is None)
+    try:
+        if not unchanged:
             atomic_write(dropin, payload)
             legacy.unlink(missing_ok=True)
-            effective = salt.config.master_config(str(config))
-            if effective["file_roots"].get(environment) != file_roots or \
-               effective["pillar_roots"].get(environment) != pillar_roots:
-                abort(f"master includes override the configuration for {environment}")
-        except BaseException:
+        effective = salt.config.master_config(str(config))
+        if effective["file_roots"].get(environment) != file_roots or \
+           effective["pillar_roots"].get(environment) != pillar_roots:
+            abort(f"master includes override the configuration for {environment}")
+    except BaseException:
+        if not unchanged:
             for path in (legacy, dropin):
                 saved = previous[path]
                 if saved is None:
                     path.unlink(missing_ok=True)
                 else:
                     atomic_write(path, *saved)
-            raise
-        print("Updated controller configuration")
+        raise
+    print("Controller configuration unchanged" if unchanged else "Updated controller configuration")
 PY
 }
 
