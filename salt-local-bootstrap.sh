@@ -1122,7 +1122,7 @@ run_schema1_dependencies() {
     local) sides='master, minion' ;;
   esac
   local declaration declaration_dir declaration_sls repository_id environment
-  local config_dir runtime_pillar_dir install_path dependency_pillar_root root
+  local config_dir runtime_pillar_dir install_path dependency_pillar_root manifest_digest root
   local -a declarations=()
 
   mapfile -d '' -t declarations < <(
@@ -1152,9 +1152,9 @@ run_schema1_dependencies() {
   runtime_pillar_dir="$RUNTIME_DIR/schema-1-pillar"
   dependency_pillar_root="$TARGET_DIR/dependency_pillars"
   if [ "$mode" != legacy ]; then
-    # Each project may pin a different revision of the same Git dependency.
-    # Keep these managed checkouts separate from working copies.
-    install_path="/var/cache/salt-local-bootstrap/$repository_id"
+    # Keep an existing pin set usable until the new drop-ins are validated.
+    manifest_digest="$(sha256sum < "$TARGET_DIR/$declaration")"
+    install_path="/var/cache/salt-local-bootstrap/$repository_id/${manifest_digest%% *}"
     run_root install -d -m 700 "$install_path"
   else
     install_path="$(cd "$(dirname "$TARGET_DIR")" && pwd -P)"
@@ -1164,6 +1164,11 @@ run_schema1_dependencies() {
   chmod 700 "$config_dir" "$runtime_pillar_dir"
 
   {
+    printf 'cachedir: %s\n' "$(yaml_single_quote "$RUNTIME_DIR/cache")"
+    printf 'extension_modules: %s\n' "$(yaml_single_quote "$RUNTIME_DIR/cache/extmods")"
+    printf 'pki_dir: %s\n' "$(yaml_single_quote "$RUNTIME_DIR/pki")"
+    printf 'sock_dir: %s\n' "$(yaml_single_quote "$RUNTIME_DIR/sock")"
+    printf 'log_file: %s\n' "$(yaml_single_quote "$RUNTIME_DIR/minion.log")"
     printf 'file_roots:\n'
     printf '  %s:\n' "$environment"
     for root in "${FILE_ROOTS[@]}"; do
@@ -1364,7 +1369,7 @@ install_checkout_dependencies() {
 
 main() {
   RUNTIME_DIR="$(mktemp -d)"
-  trap 'rm -rf "$RUNTIME_DIR"' EXIT
+  trap 'rm -rf -- "$RUNTIME_DIR" 2>/dev/null || run_root rm -rf -- "$RUNTIME_DIR"' EXIT
 
   case "${1:-}" in
     --install-dependencies|--prepare-salt-ssh)

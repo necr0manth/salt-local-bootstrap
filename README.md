@@ -21,7 +21,7 @@ in the project's README to apply its services separately.
 Set `PILLAR_ROOT` or `EXTRA_PILLAR_ROOTS` for external Pillar, as below. The
 master serves the tracked state snapshot. Masterless Salt reads local state
 files directly. Rerun dependency installation after changing a pin or adding
-tracked state files to the master snapshot. Reload a running Salt Master to
+tracked state files to the master snapshot. Restart a running Salt Master to
 pick up changes to its roots.
 
 ## Salt SSH from WSL
@@ -50,10 +50,12 @@ and exits. Use the `saltenv` declared in the project's
 `dependency_pillars/*/dependencies.sls`. Keep custom Salt roots in their own
 `master.d/*.conf` drop-ins. The target gets its files from the controller over SSH.
 
-The dependency manager uses the project checkout directly and keeps its
-pinned Git clones under `/var/cache/salt-local-bootstrap`. A dependency with
-an explicit `path` uses that declared target. Reserve such paths for managed
-checkouts. The controller loads the project's tracked nonsecret Pillar.
+Both checkout commands cache Git dependencies by dependency declaration under
+`/var/cache/salt-local-bootstrap`. Commit pins keep previous cached revisions
+available to existing Salt roots. A moving ref refreshes its cached checkout
+in place. An explicit dependency `path` uses that target directly, so reserve
+such paths for managed checkouts. The controller loads the project's tracked
+nonsecret Pillar.
 For local secrets, copy the project's example files to a directory outside the
 checkout and all Salt file roots. Match the SLS names included by the project's
 Pillar top. `PILLAR_ROOT` adds one such directory and `EXTRA_PILLAR_ROOTS` adds
