@@ -13,29 +13,17 @@ set -Eeuo pipefail
 #   6. Waits for a repository URL.
 #   7. Converts HTTPS Git URLs to SSH-style URLs.
 #   8. Clones the repo into the current directory and initializes submodules.
-#   9. Resolves and runs a dependency state for the cloned repo.
-#
-# Expected repo convention:
-#   salt/<repo_name>/dependencies.sls
-# or:
-#   salt/<repo_name>/dependencies/init.sls
-# or, for salt_dependency_manager schema 1:
-#   dependency_pillars/<repo_name>/dependencies.sls
-#
-# Optional explicit metadata file inside repo:
-#   .salt-bootstrap-state
-# containing for example:
-#   salt_vps1.dependencies
+#   9. Runs the repository's dependencies.sh when dependency_pillars/local.sls
+#      is configured.
 #
 # Typical use:
-#   mkdir -p /srv/salt-vps1
-#   cd /srv/salt-vps1
-#   bash /tmp/salt-machine-bootstrap.sh
+#   mkdir -p /srv/salt-project
+#   cd /srv/salt-project
+#   bash /tmp/salt-local-bootstrap.sh
 #
 # Non-interactive use:
-#   REPO_URL=https://github.com/you/salt-vps1.git \
-#   INSTALL_STATE=salt_vps1.dependencies \
-#   bash /tmp/salt-machine-bootstrap.sh
+#   REPO_URL=https://github.com/you/salt-project.git \
+#   bash /tmp/salt-local-bootstrap.sh
 # -----------------------------------------------------------------------------
 
 # -----------------------------
@@ -54,26 +42,6 @@ SALT_BOOTSTRAP_ARGS="${SALT_BOOTSTRAP_ARGS:--X -P stable}"
 
 # Ask for target directory in interactive mode unless TARGET_DIR is set.
 TARGET_DIR="${TARGET_DIR:-}"
-
-# auto       -> resolve automatically from repo convention / metadata / prompt
-# none|skip  -> skip dependency state
-# anything else -> exact state name, e.g. salt_vps1.dependencies
-INSTALL_STATE="${INSTALL_STATE:-auto}"
-BOOTSTRAP_STATE_FILE="${BOOTSTRAP_STATE_FILE:-.salt-bootstrap-state}"
-
-SALT_ID="${SALT_ID:-$(hostname -f 2>/dev/null || hostname)}"
-
-# Default pillar root inside the cloned repo.
-PILLAR_ROOT="${PILLAR_ROOT:-}"
-
-# Extra roots are colon-separated.
-# Example:
-#   EXTRA_FILE_ROOTS=/srv/salt-lib:/srv/salt-formula
-EXTRA_FILE_ROOTS="${EXTRA_FILE_ROOTS:-}"
-EXTRA_PILLAR_ROOTS="${EXTRA_PILLAR_ROOTS:-}"
-
-# Sync custom _states, _modules, etc. before applying the dependency state.
-SYNC_SALT_EXTENSIONS="${SYNC_SALT_EXTENSIONS:-1}"
 
 # Convert submodule HTTPS URLs from the same host to SSH using local git config.
 CONVERT_SUBMODULE_HTTPS_TO_SSH="${CONVERT_SUBMODULE_HTTPS_TO_SSH:-1}"
@@ -542,7 +510,6 @@ clone_repo() {
 
   mkdir -p "$TARGET_DIR"
   TARGET_DIR="$(cd "$TARGET_DIR" && pwd -P)"
-  PILLAR_ROOT="${PILLAR_ROOT:-$TARGET_DIR/pillar}"
 
   log "Target directory: $TARGET_DIR"
   log "Repository URL: $ssh_url"
@@ -576,472 +543,35 @@ clone_repo() {
 }
 
 # -----------------------------
-# Salt root discovery
+# Dependencies
 # -----------------------------
 
-FILE_ROOTS=()
-PILLAR_ROOTS=()
-FILE_ROOT_ARGS=()
-PILLAR_ROOT_ARGS=()
+run_dependencies() {
+  local script="$TARGET_DIR/dependencies.sh"
+  local local_override="$TARGET_DIR/dependency_pillars/local.sls"
+  local example="$TARGET_DIR/dependency_pillars/local.sls.example"
 
-_SEEN_FILE_ROOTS=""
-_SEEN_PILLAR_ROOTS=""
-
-add_file_root() {
-  local dir="$1"
-
-  [ -d "$dir" ] || return 0
-  dir="$(cd "$dir" && pwd -P)"
-
-  case ":$_SEEN_FILE_ROOTS:" in
-    *":$dir:"*) return 0 ;;
-  esac
-
-  _SEEN_FILE_ROOTS="${_SEEN_FILE_ROOTS}:$dir"
-  FILE_ROOTS+=("$dir")
-  FILE_ROOT_ARGS+=(--file-root "$dir")
-}
-
-add_pillar_root() {
-  local dir="$1"
-
-  [ -d "$dir" ] || return 0
-  dir="$(cd "$dir" && pwd -P)"
-
-  case ":$_SEEN_PILLAR_ROOTS:" in
-    *":$dir:"*) return 0 ;;
-  esac
-
-  _SEEN_PILLAR_ROOTS="${_SEEN_PILLAR_ROOTS}:$dir"
-  PILLAR_ROOTS+=("$dir")
-  PILLAR_ROOT_ARGS+=(--pillar-root "$dir")
-}
-
-build_salt_roots() {
-  local path extra empty_pillar
-
-  # Prefer the conventional layout:
-  #   repo/salt/<state>.sls
-  # Fall back to repo root if repo/salt does not exist.
-  if [ -d "$TARGET_DIR/salt" ]; then
-    add_file_root "$TARGET_DIR/salt"
-  else
-    add_file_root "$TARGET_DIR"
-  fi
-
-  # Add every submodule path as a file root.
-  # This makes vendored salt-formula / bootstrap-lib states visible.
-  if [ -f "$TARGET_DIR/.gitmodules" ]; then
-    while IFS= read -r path; do
-      add_file_root "$TARGET_DIR/$path"
-    done < <(
-      git -C "$TARGET_DIR" config --file .gitmodules \
-        --get-regexp 'submodule\..*\.path' 2>/dev/null \
-        | awk '{print $2}'
-    )
-  fi
-
-  if [ -n "$EXTRA_FILE_ROOTS" ]; then
-    IFS=':' read -r -a extra_file_roots <<< "$EXTRA_FILE_ROOTS"
-    for extra in "${extra_file_roots[@]}"; do
-      add_file_root "$extra"
-    done
-  fi
-
-  if [ -d "$PILLAR_ROOT" ]; then
-    add_pillar_root "$PILLAR_ROOT"
-  else
-    # Passing an explicit empty pillar root prevents accidental use of /srv/pillar.
-    empty_pillar="$RUNTIME_DIR/empty-pillar"
-    mkdir -p "$empty_pillar"
-    add_pillar_root "$empty_pillar"
-  fi
-
-  if [ -n "$EXTRA_PILLAR_ROOTS" ]; then
-    IFS=':' read -r -a extra_pillar_roots <<< "$EXTRA_PILLAR_ROOTS"
-    for extra in "${extra_pillar_roots[@]}"; do
-      add_pillar_root "$extra"
-    done
-  fi
-
-  if [ "${#FILE_ROOTS[@]}" -eq 0 ]; then
-    fail "No Salt file roots found"
-  fi
-}
-
-# -----------------------------
-# Dependency state resolver
-# -----------------------------
-
-normalize_state_name() {
-  local state="$1"
-
-  state="$(printf '%s' "$state" | trim_text)"
-
-  # Accept user input like:
-  #   salt://foo/bar.sls
-  #   foo/bar.sls
-  #   foo/bar/init.sls
-  #   foo.bar
-  state="${state#salt://}"
-  state="${state%.sls}"
-  state="${state%/init}"
-  state="${state//\//.}"
-
-  # Remove accidental leading/trailing dots.
-  state="${state#.}"
-  state="${state%.}"
-
-  printf '%s\n' "$state"
-}
-
-state_to_relpath() {
-  local state="$1"
-  printf '%s\n' "${state//./\/}"
-}
-
-state_exists() {
-  local state="$1"
-  local rel root
-
-  state="$(normalize_state_name "$state")"
-  [ -n "$state" ] || return 1
-
-  rel="$(state_to_relpath "$state")"
-
-  for root in "${FILE_ROOTS[@]}"; do
-    if [ -f "$root/$rel.sls" ]; then
+  [ -f "$script" ] || fail "Repository does not provide dependencies.sh: $script"
+  if [ ! -f "$local_override" ]; then
+    if [ -f "$example" ]; then
+      log "Configure $local_override from $example, then run ./dependencies.sh"
       return 0
     fi
+    fail "Repository requires $local_override"
+  fi
 
-    if [ -f "$root/$rel/init.sls" ]; then
-      return 0
-    fi
-  done
-
-  return 1
+  log "Applying repository dependencies"
+  run_root bash "$script"
 }
 
-show_state_search_paths() {
-  local state="$1"
-  local rel root
-
-  state="$(normalize_state_name "$state")"
-  rel="$(state_to_relpath "$state")"
-
-  for root in "${FILE_ROOTS[@]}"; do
-    printf '  %s\n' "$root/$rel.sls" >&2
-    printf '  %s\n' "$root/$rel/init.sls" >&2
-  done
-}
-
-repo_name_from_origin() {
-  local url name
-
-  url="$(git -C "$TARGET_DIR" remote get-url origin 2>/dev/null || true)"
-
-  if [ -z "$url" ]; then
-    name="$(basename "$TARGET_DIR")"
-  else
-    url="${url%/}"
-    url="${url%.git}"
-    url="${url%%\?*}"
-    url="${url%%#*}"
-    name="${url##*/}"
-    name="${name##*:}"
-  fi
-
-  printf '%s\n' "$name"
-}
-
-safe_state_namespace_from_repo() {
-  local name="$1"
-
-  # Dots are awkward in Salt state-tree names because dots separate path components.
-  # Keep hyphens, but also test an underscore variant separately.
-  printf '%s\n' "$name" \
-    | sed \
-      -e 's/[.]/_/g' \
-      -e 's/[^A-Za-z0-9_-]/_/g'
-}
-
-read_bootstrap_state_file() {
-  local file="$TARGET_DIR/$BOOTSTRAP_STATE_FILE"
-
-  [ -f "$file" ] || return 1
-
-  # First non-empty, non-comment line.
-  grep -v '^[[:space:]]*$' "$file" \
-    | grep -v '^[[:space:]]*#' \
-    | head -n 1 \
-    | trim_text
-}
-
-try_state() {
-  local state="$1"
-
-  state="$(normalize_state_name "$state")"
-
-  if state_exists "$state"; then
-    printf '%s\n' "$state"
-    return 0
-  fi
-
-  return 1
-}
-
-resolve_state_from_prompt() {
-  local input="$1"
-  local state
-
-  state="$(normalize_state_name "$input")"
-  [ -n "$state" ] || return 1
-
-  # If user already entered something ending with .dependencies, treat it as exact.
-  if [[ "$state" == *.dependencies ]]; then
-    try_state "$state" && return 0
-    return 1
-  fi
-
-  # User-requested behavior:
-  #   prompt "foo" -> first try foo.dependencies, then foo itself.
-  try_state "$state.dependencies" && return 0
-  try_state "$state" && return 0
-
-  return 1
-}
-
-resolve_install_state() {
-  local explicit declared repo safe_repo underscore_repo candidate resolved input
-
-  case "$INSTALL_STATE" in
-    none|skip|false|0)
-      printf '%s\n' ""
-      return 0
-      ;;
-  esac
-
-  # 1. Environment override.
-  if [ -n "${INSTALL_STATE:-}" ] && [ "$INSTALL_STATE" != "auto" ]; then
-    explicit="$(normalize_state_name "$INSTALL_STATE")"
-
-    if state_exists "$explicit"; then
-      printf '%s\n' "$explicit"
-      return 0
-    fi
-
-    printf 'INSTALL_STATE was set to "%s", but the state was not found.\n' "$explicit" >&2
-    printf 'Searched:\n' >&2
-    show_state_search_paths "$explicit"
-    fail "Explicit INSTALL_STATE does not exist"
-  fi
-
-  # 2. Repo metadata file.
-  if declared="$(read_bootstrap_state_file)"; then
-    declared="$(normalize_state_name "$declared")"
-
-    if state_exists "$declared"; then
-      printf '%s\n' "$declared"
-      return 0
-    fi
-
-    printf '%s contains "%s", but the state was not found.\n' \
-      "$BOOTSTRAP_STATE_FILE" "$declared" >&2
-    printf 'Searched:\n' >&2
-    show_state_search_paths "$declared"
-    fail "Bootstrap state declared by repo does not exist"
-  fi
-
-  # 3. Convention: <git_repo_name>.dependencies.
-  repo="$(repo_name_from_origin)"
-  safe_repo="$(safe_state_namespace_from_repo "$repo")"
-  underscore_repo="${safe_repo//-/_}"
-
-  for candidate in \
-    "$repo.dependencies" \
-    "$safe_repo.dependencies" \
-    "$underscore_repo.dependencies"
-  do
-    if resolved="$(try_state "$candidate")"; then
-      printf '%s\n' "$resolved"
-      return 0
-    fi
-  done
-
-  # 4. Interactive fallback.
-  if [ ! -r /dev/tty ] || [ ! -w /dev/tty ]; then
-    fail "Could not auto-detect dependency state and no TTY is available. Set INSTALL_STATE."
-  fi
-
-  {
-    printf '\n'
-    printf 'Could not auto-detect dependency state.\n'
-    printf 'Expected one of these by convention:\n'
-    printf '  %s.dependencies\n' "$repo"
-    printf '  %s.dependencies\n' "$safe_repo"
-    printf '  %s.dependencies\n' "$underscore_repo"
-    printf '\n'
-    printf 'You can enter either a namespace, like:\n'
-    printf '  salt_vps1\n'
-    printf 'or an exact state, like:\n'
-    printf '  salt_vps1.dependencies\n'
-    printf '  bootstrap.install\n'
-    printf '\n'
-  } > /dev/tty
-
-  while true; do
-    printf 'Dependency state or namespace: ' > /dev/tty
-    IFS= read -r input < /dev/tty
-
-    if resolved="$(resolve_state_from_prompt "$input")"; then
-      printf '%s\n' "$resolved"
-      return 0
-    fi
-
-    input="$(normalize_state_name "$input")"
-
-    {
-      printf 'State not found for "%s". Searched:\n' "$input"
-      show_state_search_paths "$input.dependencies"
-      show_state_search_paths "$input"
-      printf '\n'
-    } > /dev/tty
-  done
-}
-
-# -----------------------------
-# Run repo dependency state
-# -----------------------------
-
-yaml_single_quote() {
-  local value="$1"
-  value="${value//\'/\'\'}"
-  printf "'%s'" "$value"
-}
-
-run_schema1_dependencies() {
-  local salt_call="$1"
-  local declaration declaration_dir declaration_sls repository_id environment
-  local config_dir runtime_pillar_dir install_path dependency_pillar_root root
-  local -a declarations=()
-
-  mapfile -d '' -t declarations < <(
-    git -C "$TARGET_DIR" ls-files -z -- ':(glob)dependency_pillars/*/dependencies.sls'
-  )
-
-  if [ "${#declarations[@]}" -ne 1 ]; then
-    fail "salt_dependency_manager requires exactly one tracked dependency_pillars/*/dependencies.sls; found ${#declarations[@]}"
-  fi
-
-  declaration="${declarations[0]}"
-  declaration_dir="${declaration#dependency_pillars/}"
-  declaration_dir="${declaration_dir%/dependencies.sls}"
-
-  if [[ ! "$declaration_dir" =~ ^salt_[A-Za-z0-9_]+$ ]]; then
-    fail "Invalid schema-1 dependency namespace: $declaration_dir"
-  fi
-
-  repository_id="${declaration_dir#salt_}"
-  if [[ ! "$repository_id" =~ ^[A-Za-z0-9_]+$ ]]; then
-    fail "Invalid schema-1 repository ID: $repository_id"
-  fi
-
-  declaration_sls="$declaration_dir.dependencies"
-  environment="${repository_id}_dependencies"
-  config_dir="$RUNTIME_DIR/schema-1-config"
-  runtime_pillar_dir="$RUNTIME_DIR/schema-1-pillar"
-  dependency_pillar_root="$TARGET_DIR/dependency_pillars"
-  install_path="$(cd "$(dirname "$TARGET_DIR")" && pwd -P)"
-
-  mkdir -p "$config_dir" "$runtime_pillar_dir/salt_local_bootstrap"
-  chmod 700 "$config_dir" "$runtime_pillar_dir"
-
-  {
-    printf 'file_roots:\n'
-    printf '  %s:\n' "$environment"
-    for root in "${FILE_ROOTS[@]}"; do
-      printf '    - %s\n' "$(yaml_single_quote "$root")"
-    done
-    printf 'pillar_roots:\n'
-    printf '  %s:\n' "$environment"
-    printf '    - %s\n' "$(yaml_single_quote "$runtime_pillar_dir")"
-    printf '    - %s\n' "$(yaml_single_quote "$dependency_pillar_root")"
-  } > "$config_dir/minion"
-
-  {
-    printf '%s:\n' "$environment"
-    printf "  '*':\n"
-    printf '    - %s\n' "$declaration_sls"
-    printf '    - salt_local_bootstrap.runtime\n'
-  } > "$runtime_pillar_dir/top.sls"
-
-  {
-    printf 'salt_dependency_manager:\n'
-    printf '  sides: [minion]\n'
-    printf '  install_path: %s\n' "$(yaml_single_quote "$install_path")"
-    printf '  repositories:\n'
-    printf '    %s:\n' "$repository_id"
-    printf '      path: %s\n' "$(yaml_single_quote "$TARGET_DIR")"
-  } > "$runtime_pillar_dir/salt_local_bootstrap/runtime.sls"
-
-  if [ "$SYNC_SALT_EXTENSIONS" = "1" ]; then
-    log "Syncing Salt extension modules from schema-1 file roots"
-    run_root "$salt_call" --local --retcode-passthrough --id "$SALT_ID" \
-      --config-dir "$config_dir" \
-      saltutil.sync_all saltenv="$environment"
-  fi
-
-  log "Applying dependency state: salt_dependency_manager"
-  run_root "$salt_call" --local --retcode-passthrough --id "$SALT_ID" \
-    --config-dir "$config_dir" \
-    state.apply salt_dependency_manager \
-    saltenv="$environment" pillarenv="$environment"
-}
-
-run_repo_dependencies() {
-  local salt_call resolved_install_state
-
-  salt_call="$(find_salt_call)" || fail "salt-call is required to run dependency state"
-
-  build_salt_roots
-
-  log "Salt file roots:"
-  for root in "${FILE_ROOTS[@]}"; do
-    printf '  %s\n' "$root" >&2
-  done
-
-  log "Salt pillar roots:"
-  for root in "${PILLAR_ROOTS[@]}"; do
-    printf '  %s\n' "$root" >&2
-  done
-
-  resolved_install_state="$(resolve_install_state)"
-
-  if [ -z "$resolved_install_state" ]; then
-    log "Dependency state is disabled; skipping"
-    return
-  fi
-
-  log "Resolved dependency state: $resolved_install_state"
-
-  if [ "$resolved_install_state" = "salt_dependency_manager" ]; then
-    run_schema1_dependencies "$salt_call"
-    return
-  fi
-
-  if [ "$SYNC_SALT_EXTENSIONS" = "1" ]; then
-    log "Syncing Salt extension modules from file roots"
-    run_root "$salt_call" --local --retcode-passthrough --id "$SALT_ID" \
-      "${FILE_ROOT_ARGS[@]}" \
-      "${PILLAR_ROOT_ARGS[@]}" \
-      saltutil.sync_all
-  fi
-
-  log "Applying dependency state: $resolved_install_state"
-  run_root "$salt_call" --local --retcode-passthrough --id "$SALT_ID" \
-    "${FILE_ROOT_ARGS[@]}" \
-    "${PILLAR_ROOT_ARGS[@]}" \
-    state.apply "$resolved_install_state"
+install_checkout_dependencies() {
+  local option="$1"
+  shift
+  [ "$#" -eq 1 ] || fail "Usage: bash salt-local-bootstrap.sh $option PROJECT_CHECKOUT"
+  TARGET_DIR="$(cd -- "$1" && pwd -P)" || fail "Project checkout does not exist: $1"
+  git -C "$TARGET_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
+    fail "Expected a Git checkout: $TARGET_DIR"
+  run_dependencies
 }
 
 # -----------------------------
@@ -1050,7 +580,14 @@ run_repo_dependencies() {
 
 main() {
   RUNTIME_DIR="$(mktemp -d)"
-  trap 'rm -rf "$RUNTIME_DIR"' EXIT
+  trap 'rm -rf -- "$RUNTIME_DIR" 2>/dev/null || run_root rm -rf -- "$RUNTIME_DIR"' EXIT
+
+  case "${1:-}" in
+    --install-dependencies|--prepare-salt-ssh)
+      install_checkout_dependencies "$@"
+      return
+      ;;
+  esac
 
   if [ "$(id -u)" -eq 0 ]; then
     log "Running as root. SSH key and cloned repo will belong to root."
@@ -1062,10 +599,10 @@ main() {
   show_pubkey_and_get_repo_url
   prompt_target_dir
   clone_repo
-  run_repo_dependencies
+  run_dependencies
 
   log "Done"
-  log "Next usual step: salt-call --local --retcode-passthrough state.apply"
+  log "Next usual step: deploy with Salt after dependencies.sh completes"
 }
 
 main "$@"
