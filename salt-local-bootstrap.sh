@@ -20,7 +20,7 @@ set -Eeuo pipefail
 # or:
 #   salt/<repo_name>/dependencies/init.sls
 # or, for salt_dependency_manager schema 2:
-#   dependency_pillars/salt_<repo_name>/dependencies.sls
+#   dependency_pillars/dependencies.sls
 #
 # Optional explicit metadata file inside repo:
 #   .salt-bootstrap-state
@@ -1159,32 +1159,20 @@ run_schema2_dependencies() {
     controller) sides=master ;;
     local) sides='master, minion' ;;
   esac
-  local declaration declaration_dir declaration_sls repository_id environment
+  local declaration declaration_sls repository_id environment
   local config_dir runtime_pillar_dir dependency_pillar_root root salt_python
   local -a declarations=()
 
   mapfile -d '' -t declarations < <(
-    git -C "$TARGET_DIR" ls-files -z -- ':(glob)dependency_pillars/*/dependencies.sls'
+    git -C "$TARGET_DIR" ls-files -z -- 'dependency_pillars/dependencies.sls'
   )
 
   if [ "${#declarations[@]}" -ne 1 ]; then
-    fail "salt_dependency_manager requires exactly one tracked dependency_pillars/*/dependencies.sls; found ${#declarations[@]}"
+    fail "salt_dependency_manager requires exactly one tracked dependency_pillars/dependencies.sls; found ${#declarations[@]}"
   fi
 
   declaration="${declarations[0]}"
-  declaration_dir="${declaration#dependency_pillars/}"
-  declaration_dir="${declaration_dir%/dependencies.sls}"
-
-  if [[ ! "$declaration_dir" =~ ^salt_[A-Za-z0-9_]+$ ]]; then
-    fail "Invalid schema-2 dependency namespace: $declaration_dir"
-  fi
-
-  repository_id="${declaration_dir#salt_}"
-  if [[ ! "$repository_id" =~ ^[A-Za-z0-9_]+$ ]]; then
-    fail "Invalid schema-2 repository ID: $repository_id"
-  fi
-
-  declaration_sls="$declaration_dir.dependencies"
+  declaration_sls="dependencies"
   environment=base
   config_dir="$RUNTIME_DIR/schema-2-config"
   runtime_pillar_dir="$RUNTIME_DIR/schema-2-pillar"
@@ -1192,11 +1180,33 @@ run_schema2_dependencies() {
   salt_python="$(dirname -- "$(readlink -f -- "$salt_call")")/bin/python3"
   [ -x "$salt_python" ] || salt_python=python3
 
-  mkdir -p "$config_dir" "$runtime_pillar_dir/salt_local_bootstrap" \
-    "$runtime_pillar_dir/$declaration_dir"
+  repository_id="$(run_root "$salt_python" - "$TARGET_DIR/$declaration" <<'PY'
+import sys
+
+import salt.utils.yaml
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    config = salt.utils.yaml.safe_load(stream)
+repositories = config["salt_dependency_manager"]["repositories"]
+local_repositories = [
+    name for name, repository in repositories.items()
+    if isinstance(repository, dict) and repository.get("source") == "local"
+]
+if len(local_repositories) != 1:
+    raise SystemExit(
+        "salt_dependency_manager requires exactly one local repository in the declaration"
+    )
+print(local_repositories[0])
+PY
+)" || fail "Cannot determine the local repository ID from $declaration"
+  if [[ ! "$repository_id" =~ ^[A-Za-z0-9_]+$ ]]; then
+    fail "Invalid schema-2 repository ID: $repository_id"
+  fi
+
+  mkdir -p "$config_dir" "$runtime_pillar_dir/salt_local_bootstrap"
   chmod 700 "$config_dir" "$runtime_pillar_dir"
 
-  cp -- "$TARGET_DIR/$declaration" "$runtime_pillar_dir/$declaration_dir/dependencies.sls"
+  cp -- "$TARGET_DIR/$declaration" "$runtime_pillar_dir/dependencies.sls"
   if [ -f "$dependency_pillar_root/local.sls" ]; then
     cp -- "$dependency_pillar_root/local.sls" "$runtime_pillar_dir/local.sls"
   else

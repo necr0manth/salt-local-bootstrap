@@ -47,7 +47,7 @@ sudo salt-ssh --roster-file="$roster" "$target" state.apply saltenv="$environmen
 Preparation initializes and verifies the pinned dependency manager submodule.
 It leaves an initialized checkout with local changes or another revision in place
 and exits. Use the `saltenv` declared in the project's
-`dependency_pillars/*/dependencies.sls`. Keep custom Salt roots in their own
+`dependency_pillars/dependencies.sls`. Keep custom Salt roots in their own
 `master.d/*.conf` drop-ins. The target gets its files from the controller over SSH.
 
 Schema-2 dependency declarations omit machine-specific repository paths.
