@@ -50,12 +50,16 @@ and exits. Use the `saltenv` declared in the project's
 `dependency_pillars/*/dependencies.sls`. Keep custom Salt roots in their own
 `master.d/*.conf` drop-ins. The target gets its files from the controller over SSH.
 
-Both checkout commands cache Git dependencies by dependency declaration under
-`/var/cache/salt-local-bootstrap`. Commit pins keep previous cached revisions
-available to existing Salt roots. A moving ref refreshes its cached checkout
-in place. An explicit dependency `path` uses that target directly, so reserve
-such paths for managed checkouts. The controller loads the project's tracked
-nonsecret Pillar.
+Schema-2 dependency declarations omit machine-specific repository paths.
+Copy the project's `dependency_pillars/local.sls.example` to the ignored
+`dependency_pillars/local.sls` and set each repository path and install path
+there. The local override is loaded after the tracked dependency pillar. If it
+is absent during bootstrap, the script uses the current checkout path and
+sensible `/root/<repository>` defaults for Git dependencies. Repositories with
+`mode: force` are checked out to the pinned ref even when that ref is older
+than the current checkout; `mode: verify` verifies an existing repository URL
+without changing it and clones the selected ref only when the path is missing.
+The controller loads the project's tracked nonsecret Pillar.
 For local secrets, copy the project's example files to a directory outside the
 checkout and all Salt file roots. Match the SLS names included by the project's
 Pillar top. `PILLAR_ROOT` adds one such directory and `EXTRA_PILLAR_ROOTS` adds
@@ -67,8 +71,7 @@ Pillar and files from the external Pillar roots. Rerun bootstrap after Pillar
 changes to refresh that snapshot. Add new state files to Git and rerun
 preparation after checkout changes.
 Restart a separately running Salt Master to load the updated configuration.
-For a project with no dependencies, its schema-1 declaration can use
-`repositories: {}` and `repository_order: []`.
+Schema-2 dependency declarations use `schema: 2`.
 
 ## Standalone Salt
 

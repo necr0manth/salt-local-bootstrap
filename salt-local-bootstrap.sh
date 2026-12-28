@@ -19,8 +19,8 @@ set -Eeuo pipefail
 #   salt/<repo_name>/dependencies.sls
 # or:
 #   salt/<repo_name>/dependencies/init.sls
-# or, for salt_dependency_manager schema 1:
-#   dependency_pillars/<repo_name>/dependencies.sls
+# or, for salt_dependency_manager schema 2:
+#   dependency_pillars/salt_<repo_name>/dependencies.sls
 #
 # Optional explicit metadata file inside repo:
 #   .salt-bootstrap-state
@@ -1152,7 +1152,7 @@ with (cache / ".publish.lock").open("a") as lock:
 PY
 }
 
-run_schema1_dependencies() {
+run_schema2_dependencies() {
   local salt_call="$1"
   local mode="${2:-legacy}" sides=minion
   case "$mode" in
@@ -1160,7 +1160,7 @@ run_schema1_dependencies() {
     local) sides='master, minion' ;;
   esac
   local declaration declaration_dir declaration_sls repository_id environment
-  local config_dir runtime_pillar_dir install_path dependency_pillar_root manifest_digest root
+  local config_dir runtime_pillar_dir dependency_pillar_root root salt_python
   local -a declarations=()
 
   mapfile -d '' -t declarations < <(
@@ -1176,30 +1176,62 @@ run_schema1_dependencies() {
   declaration_dir="${declaration_dir%/dependencies.sls}"
 
   if [[ ! "$declaration_dir" =~ ^salt_[A-Za-z0-9_]+$ ]]; then
-    fail "Invalid schema-1 dependency namespace: $declaration_dir"
+    fail "Invalid schema-2 dependency namespace: $declaration_dir"
   fi
 
   repository_id="${declaration_dir#salt_}"
   if [[ ! "$repository_id" =~ ^[A-Za-z0-9_]+$ ]]; then
-    fail "Invalid schema-1 repository ID: $repository_id"
+    fail "Invalid schema-2 repository ID: $repository_id"
   fi
 
   declaration_sls="$declaration_dir.dependencies"
-  environment="${repository_id}_dependencies"
-  config_dir="$RUNTIME_DIR/schema-1-config"
-  runtime_pillar_dir="$RUNTIME_DIR/schema-1-pillar"
+  environment=base
+  config_dir="$RUNTIME_DIR/schema-2-config"
+  runtime_pillar_dir="$RUNTIME_DIR/schema-2-pillar"
   dependency_pillar_root="$TARGET_DIR/dependency_pillars"
-  if [ "$mode" != legacy ]; then
-    # Keep an existing pin set usable until the new drop-ins are validated.
-    manifest_digest="$(sha256sum < "$TARGET_DIR/$declaration")"
-    install_path="/var/cache/salt-local-bootstrap/$repository_id/${manifest_digest%% *}"
-    run_root install -d -m 700 "$install_path"
-  else
-    install_path="$(cd "$(dirname "$TARGET_DIR")" && pwd -P)"
-  fi
+  salt_python="$(dirname -- "$(readlink -f -- "$salt_call")")/bin/python3"
+  [ -x "$salt_python" ] || salt_python=python3
 
-  mkdir -p "$config_dir" "$runtime_pillar_dir/salt_local_bootstrap"
+  mkdir -p "$config_dir" "$runtime_pillar_dir/salt_local_bootstrap" \
+    "$runtime_pillar_dir/$declaration_dir"
   chmod 700 "$config_dir" "$runtime_pillar_dir"
+
+  cp -- "$TARGET_DIR/$declaration" "$runtime_pillar_dir/$declaration_dir/dependencies.sls"
+  if [ -f "$dependency_pillar_root/local.sls" ]; then
+    cp -- "$dependency_pillar_root/local.sls" "$runtime_pillar_dir/local.sls"
+  else
+    run_root "$salt_python" - "$TARGET_DIR/$declaration" "$repository_id" "$TARGET_DIR" \
+      > "$runtime_pillar_dir/local.sls" <<'PY'
+import json
+import sys
+
+import salt.utils.yaml
+
+declaration_path, repository_id, checkout = sys.argv[1:]
+with open(declaration_path, encoding="utf-8") as stream:
+    config = salt.utils.yaml.safe_load(stream)
+repositories = config["salt_dependency_manager"]["repositories"]
+generated = {}
+for name, repository in repositories.items():
+    path = repository.get("path")
+    if name == repository_id:
+        path = checkout
+    elif not path:
+        if repository.get("source") != "git":
+            raise SystemExit(
+                f"dependency_pillars/local.sls is required to set the path for {name}"
+            )
+        url = (repository.get("url") or "").strip().rstrip("/")
+        basename = url.rsplit("/", 1)[-1].rsplit(":", 1)[-1]
+        if basename.endswith(".git"):
+            basename = basename[:-4]
+        if not basename:
+            raise SystemExit(f"cannot derive an install path for {name}")
+        path = f"/root/{basename}"
+    generated[name] = {"path": path}
+print(json.dumps({"salt_dependency_manager": {"repositories": generated}}, indent=2))
+PY
+  fi
 
   {
     printf 'cachedir: %s\n' "$(yaml_single_quote "$RUNTIME_DIR/cache")"
@@ -1215,49 +1247,27 @@ run_schema1_dependencies() {
     printf 'pillar_roots:\n'
     printf '  %s:\n' "$environment"
     printf '    - %s\n' "$(yaml_single_quote "$runtime_pillar_dir")"
-    printf '    - %s\n' "$(yaml_single_quote "$dependency_pillar_root")"
   } > "$config_dir/minion"
 
   {
     printf '%s:\n' "$environment"
     printf "  '*':\n"
     printf '    - %s\n' "$declaration_sls"
+    printf '    - local\n'
     printf '    - salt_local_bootstrap.runtime\n'
   } > "$runtime_pillar_dir/top.sls"
 
   {
     printf 'salt_dependency_manager:\n'
     printf '  sides: [%s]\n' "$sides"
-    printf '  install_path: %s\n' "$(yaml_single_quote "$install_path")"
     printf '  repositories:\n'
     printf '    %s:\n' "$repository_id"
     printf '      path: %s\n' "$(yaml_single_quote "$TARGET_DIR")"
-    if [ "$mode" != legacy ]; then
-      printf '      source: local\n'
-    fi
+    printf '      source: local\n'
   } > "$runtime_pillar_dir/salt_local_bootstrap/runtime.sls"
 
-  if [ "$mode" != legacy ]; then
-    local order
-    order="$(run_root "$salt_call" --local --retcode-passthrough --out=json --id "$SALT_ID" \
-      --config-dir "$config_dir" pillar.get salt_dependency_manager:repository_order \
-      saltenv="$environment" pillarenv="$environment")"
-    if python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["local"] not in ("", [], None))' <<< "$order"; then
-      if [ ! -d "$TARGET_DIR/pillar" ]; then
-        local declared_pillar
-        declared_pillar="$(run_root "$salt_call" --local --retcode-passthrough --out=json --id "$SALT_ID" \
-          --config-dir "$config_dir" pillar.get "salt_dependency_manager:repositories:$repository_id:pillar_roots" \
-          saltenv="$environment" pillarenv="$environment")"
-        if python3 -c 'import json, sys; sys.exit(json.load(sys.stdin)["local"] not in ("", None))' <<< "$declared_pillar"; then
-          printf '      pillar_roots: []\n' >> "$runtime_pillar_dir/salt_local_bootstrap/runtime.sls"
-        fi
-      fi
-      printf '  repository_order: [%s]\n' "$repository_id" >> "$runtime_pillar_dir/salt_local_bootstrap/runtime.sls"
-    fi
-  fi
-
   if [ "$SYNC_SALT_EXTENSIONS" = "1" ]; then
-    log "Syncing Salt extension modules from schema-1 file roots"
+    log "Syncing Salt extension modules from schema-2 file roots"
     run_root "$salt_call" --local --retcode-passthrough --id "$SALT_ID" \
       --config-dir "$config_dir" \
       saltutil.sync_all saltenv="$environment"
@@ -1338,7 +1348,7 @@ run_repo_dependencies() {
   log "Resolved dependency state: $resolved_install_state"
 
   if [ "$resolved_install_state" = "salt_dependency_manager" ]; then
-    run_schema1_dependencies "$salt_call"
+    run_schema2_dependencies "$salt_call"
     return
   fi
 
@@ -1392,13 +1402,16 @@ install_checkout_dependencies() {
   git -C "$TARGET_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 ||
     fail "Expected a Git checkout: $TARGET_DIR"
   salt_call="$(find_salt_call)" || fail "salt-call is required to install dependencies"
-  [ -z "$(git -C "$TARGET_DIR" ls-files --others -- pillar dependency_pillars)" ] ||
+  local untracked
+  untracked="$(git -C "$TARGET_DIR" ls-files --others -- pillar dependency_pillars |
+    grep -vxF 'dependency_pillars/local.sls' || true)"
+  [ -z "$untracked" ] ||
     fail "Move local Pillar files out of the checkout and supply their directory with PILLAR_ROOT or EXTRA_PILLAR_ROOTS."
 
   verify_dependency_manager
   build_salt_roots
   state_exists salt_dependency_manager || fail "The checkout does not provide salt_dependency_manager"
-  run_schema1_dependencies "$salt_call" "$mode"
+  run_schema2_dependencies "$salt_call" "$mode"
 }
 
 # -----------------------------
