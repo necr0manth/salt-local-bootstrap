@@ -1,82 +1,10 @@
 # salt-local-bootstrap
 
-Install a Salt project's dependencies locally, prepare a Salt SSH controller
-in WSL, or bootstrap a new machine.
+Installs Salt and Git, creates an SSH key for Git access, clones a Salt project
+with submodules, and runs the project's own `dependencies.sh` when its local
+dependency configuration is present.
 
-## Local dependencies
-
-With Git, `salt-call`, and Linux mount namespace support available, run this
-from a checked-out Salt project next to `salt-local-bootstrap`:
-
-```sh
-sudo bash ../salt-local-bootstrap/salt-local-bootstrap.sh --install-dependencies "$PWD"
-```
-
-The command uses the current checkout and installs its pinned dependencies on
-the current machine. It registers the project's roots for a master and for
-masterless `salt-call`. You can run it with no Salt daemons or `salt-ssh`
-installed. It applies only the dependency state. Use the deployment command
-in the project's README to apply its services separately.
-
-Set `PILLAR_ROOT` or `EXTRA_PILLAR_ROOTS` for external Pillar, as below. The
-master serves the tracked state snapshot. Masterless Salt reads local state
-files directly. Rerun dependency installation after changing a pin or adding
-tracked state files to the master snapshot. Restart a running Salt Master to
-pick up changes to its roots.
-
-## Salt SSH from WSL
-
-Run these commands in WSL with Salt's `salt-call` and `salt-ssh` installed. The
-controller needs Git access to the project's dependencies and mount namespace
-support (WSL 2). The target needs Python and SSH access. Configure your target in a local copy of
-[`roster.example`](roster.example) and verify its host key independently before
-adding it to the controller account's known hosts.
-
-```sh
-project=/mnt/c/Projects/infrastructure/salt-project
-roster="$HOME/.config/salt/roster"
-environment=project
-target=project-host
-
-sudo PILLAR_ROOT=/etc/salt/pillar/project bash salt-local-bootstrap.sh --prepare-salt-ssh "$project"
-sudo salt-ssh --roster-file="$roster" "$target" test.ping
-sudo salt-ssh --roster-file="$roster" "$target" state.apply saltenv="$environment" pillarenv="$environment" test=True
-sudo salt-ssh --roster-file="$roster" "$target" state.apply saltenv="$environment" pillarenv="$environment"
-```
-
-Preparation initializes and verifies the pinned dependency manager submodule.
-It leaves an initialized checkout with local changes or another revision in place
-and exits. Use the `saltenv` declared in the project's
-`dependency_pillars/dependencies.sls`. Keep custom Salt roots in their own
-`master.d/*.conf` drop-ins. The target gets its files from the controller over SSH.
-
-Schema-2 dependency declarations omit machine-specific repository paths.
-Copy the project's `dependency_pillars/local.sls.example` to the ignored
-`dependency_pillars/local.sls` and set each repository path and install path
-there. The local override is loaded after the tracked dependency pillar. If it
-is absent during bootstrap, the script uses the current checkout path and
-sensible `/root/<repository>` defaults for Git dependencies. Repositories with
-`mode: force` are checked out to the pinned ref even when that ref is older
-than the current checkout; `mode: verify` verifies an existing repository URL
-without changing it and clones the selected ref only when the path is missing.
-The controller loads the project's tracked nonsecret Pillar.
-For local secrets, copy the project's example files to a directory outside the
-checkout and all Salt file roots. Match the SLS names included by the project's
-Pillar top. `PILLAR_ROOT` adds one such directory and `EXTRA_PILLAR_ROOTS` adds
-more using colon-separated paths. Omit both for projects without local Pillar.
-The controller serves a snapshot of tracked state files with Pillar excluded.
-For a non-root Salt Master, install `acl`. Bootstrap makes a private Pillar
-snapshot readable by the configured master user. It copies tracked repository
-Pillar and files from the external Pillar roots. Rerun bootstrap after Pillar
-changes to refresh that snapshot. Add new state files to Git and rerun
-preparation after checkout changes.
-Restart a separately running Salt Master to load the updated configuration.
-Schema-2 dependency declarations use `schema: 2`.
-
-## Standalone Salt
-
-Either command installs Salt and Git, configures SSH access for Git, checks
-out the project with submodules, and applies its dependency state locally.
+## Fresh machine
 
 ```sh
 bash <(curl -fsSL https://raw.githubusercontent.com/necr0manth/salt-local-bootstrap/main/salt-local-bootstrap.sh)
@@ -84,9 +12,55 @@ bash <(curl -fsSL https://raw.githubusercontent.com/necr0manth/salt-local-bootst
 wget -qO- https://raw.githubusercontent.com/necr0manth/salt-local-bootstrap/main/salt-local-bootstrap.sh | bash
 ```
 
-`REPO_URL`, `TARGET_DIR` and `INSTALL_STATE` select the project and dependency
-state. `PILLAR_ROOT` and `EXTRA_{FILE,PILLAR}_ROOTS` add or override root paths.
-`SALT_ID`, `SYNC_SALT_EXTENSIONS`, `SSH_KEY`, `SSH_KEY_COMMENT` and
-`CONVERT_SUBMODULE_HTTPS_TO_SSH` control local identity and Git setup.
-`SALT_BOOTSTRAP_{VERSION,URL,SHA256,ARGS}` control the pinned installer.
-`BOOTSTRAP_STATE_FILE` names the optional project state selector.
+The script installs Salt and Git, prints an SSH public key, asks for the
+repository URL, clones the repository with submodules, and runs
+`./dependencies.sh` if `dependency_pillars/local.sls` already exists.
+
+For a fresh checkout, create `dependency_pillars/local.sls` from
+`dependency_pillars/local.sls.example`, set the repository paths and other
+local settings, then run:
+
+```sh
+sudo ./dependencies.sh
+```
+
+After that the repository is ready for deployment. Re-running the bootstrap
+updates the checkout and submodules and runs `dependencies.sh` again when the
+local override is configured.
+
+`REPO_URL`, `TARGET_DIR`, `SSH_KEY`, `SSH_KEY_COMMENT` and
+`CONVERT_SUBMODULE_HTTPS_TO_SSH` control the bootstrap flow.
+`SALT_BOOTSTRAP_{VERSION,URL,SHA256,ARGS}` control the pinned Salt installer.
+
+## Existing checkout
+
+From an existing checkout with `dependency_pillars/local.sls` configured:
+
+```sh
+sudo ./dependencies.sh
+```
+
+The bootstrap script can also invoke it:
+
+```sh
+sudo bash ../salt-local-bootstrap/salt-local-bootstrap.sh --install-dependencies "$PWD"
+```
+
+`--prepare-salt-ssh` is accepted as an alias for the same dependency-script
+invocation. The Salt roots themselves are written by the project's
+`dependencies.sh` and `salt_dependency_manager`; the bootstrap script does not
+parse dependency declarations or create its own Salt root snapshots.
+
+## Salt SSH from WSL
+
+Configure the project's `dependency_pillars/local.sls`, run
+`sudo ./dependencies.sh`, then use Salt SSH with a local roster:
+
+```sh
+sudo salt-ssh --roster-file="$HOME/.config/salt/roster" "$target" test.ping
+sudo salt-ssh --roster-file="$HOME/.config/salt/roster" "$target" state.apply saltenv="$environment" pillarenv="$environment" test=True
+sudo salt-ssh --roster-file="$HOME/.config/salt/roster" "$target" state.apply saltenv="$environment" pillarenv="$environment"
+```
+
+See [`roster.example`](roster.example) for the roster format. Verify target
+host keys independently before adding them to known hosts.
